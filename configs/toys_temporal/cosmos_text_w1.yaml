@@ -15,7 +15,7 @@ model:
     emb_path: ./data/processed/toys/qwen3-embedding-0.6b_text.pickle
     use_pca: true
     n_components: 1024      # та же размерность, что у cosmos_sasrec: отличается только пространство товаров
-    per_component_whitening: true    # для Qwen whitening не вредит, в отличие от SASRec
+    per_component_whitening: false    # для Qwen whitening не вредит, в отличие от SASRec
     whitening_cache: ./data/processed/toys/whitening_cache_qwen.npz   # кэш не проверяет эмбеддинги — свой на каждый источник
 
   # энкодер истории
@@ -42,12 +42,12 @@ optimizer:
   lr: 1e-4                 # на тексте lr 1e-3 уже давал взрыв лосса (старый cosmos_text, 13-я эпоха)
   weight_decay: 0.0
   grad_clip: 1.0
-  num_epochs: 100          # 54 шага на эпоху: 13 962 пользователя при batch_size 256
+  num_epochs: 200          # 54 шага на эпоху: 13 962 пользователя при batch_size 256
   warmup_epochs: 0
   ema_decay: null
 
 eval:
-  every_epochs: 10
+  every_epochs: 20
   top_k: [50]
   item_groups: true        # только HR и Recall, отдельно по старым (были в train) и новым товарам: HR@50_old, ..., Recall@50_new; NewShare@50 — доля новых в выдаче
   select_metric: Recall@50_new   # best.pt — по новым товарам; отчитываемся всё равно по latest.pt
@@ -57,4 +57,4 @@ eval:
 
 output:
   dir: ./checkpoints/toys_temporal
-  run_name: cosmos_text_w1
+  run_name: cosmos_text_w1_global

@@ -80,6 +80,36 @@ def test_recommend_ranks_whole_catalog(config):
     assert recs.shape == (2, N_ITEMS) and sorted(recs[0].tolist()) == list(range(N_ITEMS))
 
 
+def _sasrec(**kwargs):
+    from models.components import ItemEmbedding
+    from models.sasrec import SASRec
+    torch.manual_seed(0)
+    defaults = dict(n_items=N_ITEMS, padding_idx=N_ITEMS, d_model=D, n_heads=2, n_layers=1, d_ff=8, dropout=0.0,
+                    max_seq_len=6, loss='mse', train_prefixes=True)
+    return SASRec(**{**defaults, **kwargs})
+
+
+def test_mse_regresses_h_on_next_item_embedding():
+    """loss=mse: среднее ‖h_i − e_{i+1}‖² / d по реальным позициям; таблица не обучается."""
+    from models.components import ItemEmbedding
+    model = _sasrec(items=ItemEmbedding.learned(N_ITEMS, D, N_ITEMS, frozen=True)).train()
+    history, target, mask = _batch()
+    loss = model.compute_loss(history, target, mask)
+    h = model.encode(history, mask)[mask > 0]
+    labels = torch.cat([history[:, 1:], target[:, None]], dim=1)[mask > 0]
+    assert torch.allclose(loss, ((h - model.items(labels)) ** 2).mean(), atol=1e-5)
+    loss.backward()
+    assert all(p.grad is None for p in model.items.parameters())
+
+
+def test_mse_requires_frozen_external_table():
+    from models.components import ItemEmbedding
+    with pytest.raises(ValueError, match='mse'):
+        _sasrec()                                                        # своя обучаемая ID-таблица
+    with pytest.raises(ValueError, match='mse'):
+        _sasrec(items=ItemEmbedding.learned(N_ITEMS, D, N_ITEMS))        # внешняя, но обучаемая
+
+
 def test_learned_source_is_rejected(config):
     with pytest.raises(ValueError, match='sasrec_text'):
         config(source='learned', emb_path=None, use_pca=None, n_components=None, per_component_whitening=None,

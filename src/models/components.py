@@ -3,6 +3,7 @@
 
     ItemEmbedding   — эмбеддинги товаров: обучаемые с нуля или замороженные текстовые.
     AlphaFuseItemEmbedding — замороженные текстовые + обучаемые ID в их null-координатах.
+    DeltaItemEmbedding — замороженные текстовые + обучаемая поправка ограниченной нормы (Let It Go?).
     HistoryEncoder  — история взаимодействий → conditioning-вектор h (n_layers SASRec-блоков).
     ConcatDenoiser  — сеть concat([x, h, t_emb]) → Linear(3d, d) с токеном «без условия» для CFG.
 
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from models.sasrec import SASRecBlock, causal_attn_mask
 from whitening import apply_whitening, load_or_compute_whitening
@@ -117,6 +119,77 @@ class ItemEmbedding(nn.Module):
     def table(self) -> torch.Tensor:
         """(N_items, d_emb) — эмбеддинги всех товаров без padding (для ретривала)."""
         return self.embedding.weight[:self.n_items]
+
+
+class DeltaItemEmbedding(nn.Module):
+    """
+    Замороженная контентная таблица + обучаемая поправка ограниченной нормы (Let It Go?, ArtemF42/let-it-go):
+
+        e_i = c_i + d_i,   ‖d_i‖ ≤ max_delta_ratio · ‖c_i‖.
+
+    У авторов c_i нормированы и ‖d_i‖ ≤ 0.5; граница относительно ‖c_i‖ — то же при любом масштабе таблицы
+    (у синтетики ‖c_i‖ = √d, как у них после умножения входа SASRec на √d). Ограничение держит эмбеддинг рядом
+    с контентом, поэтому новые товары остаются в том же пространстве, что и обученные.
+
+    Как у авторов: d ~ N(0, 0.02) у обучаемых товаров, у frozen_items (новые, в train их нет) и padding d = 0
+    навсегда — их эмбеддинг чистый контент. Ограничение — проекция строк d на шар после каждого шага
+    оптимизатора (post_step, его вызывает train.py), как в их ConstrainedNormAdam.
+
+    max_delta_ratio=None — без ограничения и с d = 0 на старте: таблица инициализирована контентом и дообучается
+    целиком (вариант content init у авторов). Градиент по d равен градиенту по e, так что Adam делает те же шаги,
+    что и по самой таблице; отличие было бы только при weight decay (он тянет к c, а не к нулю).
+
+    Args:
+        content:         замороженная таблица (ItemEmbedding.text); её строки не меняются.
+        max_delta_ratio: граница ‖d_i‖ в долях ‖c_i‖; None — без границы.
+        frozen_items:    (n_items,) bool — товары, у которых d_i = 0; None — обучаются все.
+    """
+
+    def __init__(self, content: ItemEmbedding, max_delta_ratio: float | None,
+                 frozen_items: torch.BoolTensor | None = None):
+        super().__init__()
+        if any(p.requires_grad for p in content.parameters()):
+            raise ValueError('DeltaItemEmbedding: контентная таблица должна быть замороженной')
+        if max_delta_ratio is not None and max_delta_ratio < 0:
+            raise ValueError(f'max_delta_ratio должен быть ≥ 0, получено {max_delta_ratio}')
+        self.content     = content
+        self.n_items     = content.n_items
+        self.d_emb       = content.d_emb
+        self.padding_idx = content.n_items
+        self.max_delta_ratio = max_delta_ratio
+
+        trainable = torch.ones(self.n_items + 1, dtype=torch.bool)
+        trainable[self.padding_idx] = False
+        if frozen_items is not None:
+            if frozen_items.shape != (self.n_items,):
+                raise ValueError(f'frozen_items формы {tuple(frozen_items.shape)}, ожидалось ({self.n_items},)')
+            trainable[:self.n_items] &= ~frozen_items.cpu()
+        limit = (content.embedding.weight.detach().norm(dim=-1) * max_delta_ratio if max_delta_ratio is not None
+                 else torch.full((self.n_items + 1,), float('inf')))
+        # Не в state_dict: граница выводится из таблицы, конфига и данных
+        self.register_buffer('bound', torch.where(trainable, limit, 0.0), persistent=False)
+
+        init = 0.02 if max_delta_ratio is not None else 0.0
+        self.delta = nn.Parameter(torch.randn(self.n_items + 1, self.d_emb) * init)
+        self.post_step()      # обнуляет d у frozen_items и padding, остальные строки и так внутри шара
+
+        self.info = {**content.info, 'item_delta': True, 'max_delta_ratio': max_delta_ratio,
+                     'delta_trainable_items': int(trainable.sum())}
+
+    @torch.no_grad()
+    def post_step(self) -> None:
+        """Проекция строк d на шар радиуса bound: длинные укорачиваются, у bound = 0 — обнуляются."""
+        norm  = self.delta.norm(dim=-1, keepdim=True)
+        scale = (self.bound[:, None] / norm.clamp_min(1e-12)).clamp(max=1.0)
+        self.delta.mul_(scale)
+
+    def forward(self, idx: torch.LongTensor) -> torch.Tensor:
+        return self.content(idx) + F.embedding(idx, self.delta, padding_idx=self.padding_idx)
+
+    @property
+    def table(self) -> torch.Tensor:
+        """(N_items, d_emb) — c + d всех товаров без padding (для ретривала и логитов)."""
+        return self.content.table + self.delta[:self.n_items]
 
 
 ALPHAFUSE_FUSIONS = ('add', 'replace')

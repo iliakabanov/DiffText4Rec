@@ -15,6 +15,8 @@ fit():
     - сид, данные (шаффл train — через отдельный генератор), модель, Adam или AdamW
       (optimizer.name) + линейный warmup;
     - обучение в bfloat16 autocast с gradient clipping;
+    - после каждого шага оптимизатора — post_step() у модулей модели, где он есть (проекция весов
+      на допустимое множество, см. models.components.DeltaItemEmbedding);
     - при optimizer.ema_decay — EMA обучаемых весов (класс EMA): валидация, best.pt и тест
       идут по усреднённым весам, а метрики сырых весов пишутся в log_val.csv как raw_*;
     - каждые eval.every_epochs эпох: val loss, метрики, строка в log_val.csv,
@@ -352,6 +354,8 @@ def fit(
         print(f'EMA: decay {ema.decay}, полураспад {np.log(2) / (1 - ema.decay):.0f} шагов '
               f'(≈{np.log(2) / (1 - ema.decay) / steps_per_epoch:.1f} эпох)')
     ema_weights = ema.applied if ema is not None else nullcontext
+    # Модули с ограничениями на веса: post_step() после каждого шага оптимизатора, до EMA
+    post_step_modules = [m for m in model.modules() if callable(getattr(m, 'post_step', None))]
 
     start_epoch, step, best_score = _resume(out_dir, model, optimizer, scheduler, ema, device, select_metric)
     if start_epoch >= opt.num_epochs:
@@ -390,6 +394,8 @@ def fit(
             loss.backward()
             nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
             optimizer.step()
+            for module in post_step_modules:      # проекции после шага (DeltaItemEmbedding)
+                module.post_step()
             scheduler.step()
             if ema is not None:
                 ema.update()

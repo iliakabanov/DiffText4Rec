@@ -109,7 +109,10 @@ class SASRec(nn.Module):
         max_seq_len: максимальная длина истории.
         tie_weights: использовать ли item_embedding как output projection.
         loss:        'ce' — full-softmax cross-entropy;
-                     'infonce' — контрастивный InfoNCE с neg_ratio негативами.
+                     'infonce' — контрастивный InfoNCE с neg_ratio негативами;
+                     'mse' — регрессия h на эмбеддинг следующего товара ‖h − e_next‖², как x̂_0 у
+                     диффузии за один шаг без шума; только с замороженной внешней таблицей (items),
+                     иначе таблица и h стянулись бы в ноль. temperature, loss_metric, neg_ratio не нужны.
         train_prefixes: True — лосс на каждой позиции последовательности (каждая позиция
                      предсказывает следующий товар) за один forward, как в оригинальном SASRec;
                      False — только последняя позиция → next.
@@ -167,6 +170,9 @@ class SASRec(nn.Module):
             raise ValueError('target_window > 1 требует train_prefixes=True и loss=ce')
         if freeze_items and items is not None:
             raise ValueError('freeze_items относится к своей таблице item_embedding, а не к внешним items')
+        if loss == 'mse' and (items is None or any(p.requires_grad for p in items.parameters())):
+            raise ValueError('loss=mse требует замороженную внешнюю таблицу товаров (items): '
+                             'с обучаемой таблицей регрессия схлопывает эмбеддинги')
         if loss_metric not in SASREC_LOSS_METRICS:
             raise ValueError(f'loss_metric должен быть одним из {SASREC_LOSS_METRICS}, '
                              f'получено {loss_metric!r}')
@@ -344,6 +350,8 @@ class SASRec(nn.Module):
         return F.softplus(negatives[row] - logits[row, items]).mean()
 
     def _loss(self, h: torch.Tensor, target: torch.LongTensor) -> torch.Tensor:
+        if self.loss == 'mse':
+            return F.mse_loss(h.float(), self._embed(target).float())
         if self.loss == 'infonce':
             return infonce_loss(h, target, self._embed, self.n_items, self.neg_ratio,
                                 self.loss_metric, self.temperature)

@@ -24,7 +24,7 @@ import yaml
 
 from config import TextDataConfig, TrainConfig, load_config
 from data import load_item_embeddings, load_sasrec_item_embeddings, new_item_mask, shuffle_item_embeddings
-from models.components import ItemEmbedding
+from models.components import DeltaItemEmbedding, ItemEmbedding
 from models.cosmos import DreamRecCosmos
 from models.dreamrec import DreamRec, DreamRecAlphaFuse, DreamRecFMText, DreamRecText
 from models.sasrec import SASRec, SASRecAlphaFuse
@@ -522,10 +522,14 @@ class SASRecTextConfig(TrainConfig):
 
 def build_sasrec_text(cfg: SASRecTextConfig) -> SASRec:
     """d_model — размерность таблицы товаров (n_components), выход привязан к ней же (tie_weights)."""
-    m = cfg.model
-    if m.items.source == 'learned':
+    if cfg.model.items.source == 'learned':
         raise ValueError("sasrec_text: model.items.source=learned — это обычный sasrec (model_type: sasrec)")
-    items = _cosmos_items(cfg)
+    return _sasrec_on(cfg, _cosmos_items(cfg))
+
+
+def _sasrec_on(cfg: SASRecTextConfig, items: nn.Module) -> SASRec:
+    """SASRec с внешней таблицей товаров items: d_model = items.d_emb, выход привязан к ней (tie_weights)."""
+    m = cfg.model
     return SASRec(
         n_items=cfg.data.n_items,
         padding_idx=cfg.data.padding_idx,
@@ -549,6 +553,40 @@ def build_sasrec_text(cfg: SASRecTextConfig) -> SASRec:
 
 
 # --------------------------------------------------------------------------- #
+# SASRecDelta — SASRec на замороженной таблице + обучаемая поправка ограниченной нормы
+# (Let It Go? Not Quite, github.com/ArtemF42/let-it-go)
+# --------------------------------------------------------------------------- #
+
+@dataclass(kw_only=True)
+class SASRecDeltaModelConfig(SASRecTextModelConfig):
+    max_delta_ratio: float | None   # ‖d_i‖ ≤ max_delta_ratio · ‖c_i‖, у авторов 0.5 при ‖c_i‖ = 1;
+                                    # null — без границы, d = 0 на старте: content init + дообучение всей таблицы
+
+
+@dataclass
+class SASRecDeltaConfig(TrainConfig):
+    model: SASRecDeltaModelConfig
+
+
+def build_sasrec_delta(cfg: SASRecDeltaConfig) -> SASRec:
+    """
+    Эмбеддинг товара — c_i + d_i (models.components.DeltaItemEmbedding), энкодер и лосс — как у sasrec_text,
+    так что от него модель отличается только поправкой d. У товаров, которых нет в train, d_i = 0: как у
+    авторов, их эмбеддинг — чистый контент. При max_delta_ratio: null граница снята — это вариант авторов
+    content init: таблица стартует с контента и обучается целиком, новые товары на инференсе — контент.
+    """
+    if cfg.model.items.source == 'learned':
+        raise ValueError('sasrec_delta: model.items.source=learned — поправка к обучаемой таблице не имеет смысла; '
+                         'нужен text или sasrec')
+    new_items = new_item_mask(cfg.data.data_dir, cfg.data.n_items)
+    items = DeltaItemEmbedding(_cosmos_items(cfg), cfg.model.max_delta_ratio, frozen_items=new_items)
+    ratio = cfg.model.max_delta_ratio
+    print(f'Поправка d: обучается у {items.info["delta_trainable_items"]:,} товаров из {cfg.data.n_items:,}, '
+          + (f'‖d_i‖ ≤ {ratio}·‖c_i‖' if ratio is not None else 'без границы (content init, d = 0 на старте)'))
+    return _sasrec_on(cfg, items)
+
+
+# --------------------------------------------------------------------------- #
 # Реестр
 # --------------------------------------------------------------------------- #
 
@@ -563,6 +601,7 @@ MODELS: dict[str, ModelSpec] = {
     'sasrec':             ModelSpec(SASRecConfig,            build_sasrec),
     'sasrec_alphafuse':   ModelSpec(SASRecAlphaFuseConfig,   build_sasrec_alphafuse),
     'sasrec_text':        ModelSpec(SASRecTextConfig,        build_sasrec_text),
+    'sasrec_delta':       ModelSpec(SASRecDeltaConfig,       build_sasrec_delta),
     'dreamrec':           ModelSpec(DreamRecConfig,          build_dreamrec),
     'dreamrec_text':      ModelSpec(DreamRecTextConfig,      build_dreamrec_text),
     'dreamrec_fm_text':   ModelSpec(DreamRecFMTextConfig,    build_dreamrec_fm_text),
