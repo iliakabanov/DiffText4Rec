@@ -427,10 +427,12 @@ class CosmosModelConfig:
     retrieval_metric: str              # cosine, dot, l2
     train_prefixes:   bool = False     # true — лосс на каждом префиксе истории за один проход
     target_window:    int = 1          # W: цель позиции — случайный из следующих W товаров; > 1 требует train_prefixes
-    loss:             str = 'mse'      # mse — регрессия процесса; infonce — x̂_0 против таргета и негативов
-    loss_metric:      str = 'dot'      # сходство в infonce: dot, cosine
+    loss:             str = 'mse'      # mse — регрессия процесса; infonce — x̂_0 против таргета и негативов;
+                                       # ce — x̂_0, full softmax по таблице товаров (как у SASRec)
+    loss_metric:      str = 'dot'      # сходство в infonce и ce: dot, cosine
     neg_ratio:        int = 64         # негативов на позитив (infonce)
-    temperature:      float = 1.0      # логиты infonce = сходство / temperature
+    temperature:      float = 1.0      # логиты infonce и ce = сходство / temperature
+    train_items_only: bool = False     # true — в softmax ce только товары из train (см. GenerativeRecommender.loss_items)
 
 
 @dataclass
@@ -490,6 +492,7 @@ def build_cosmos(cfg: CosmosConfig) -> DreamRecCosmos:
         retrieval_metric=m.retrieval_metric,
         train_prefixes=m.train_prefixes,
         target_window=m.target_window,
+        loss_items=_loss_items(cfg),
         **_loss_kwargs(m),
     )
 

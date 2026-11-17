@@ -177,6 +177,12 @@ class CosmosDenoiser(nn.Module):
         self.time_mlp = nn.Sequential(nn.Linear(d, d * 2), nn.GELU(), nn.Linear(d * 2, d))
         self.blocks = nn.ModuleList([DenoiserBlock(d, n_heads, max_seq_len, mlp_mult, dropout)
                                      for _ in range(n_blocks)])
+        # None — выход как есть; число — x̂_0 проецируется на сферу этого радиуса. Нужно при косинусном ce:
+        # лосс не задаёт норму x̂_0, а DDPM-цепочка от неё зависит (см. DreamRecCosmos)
+        self.out_radius: float | None = None
+        # То же, но только при сэмплинге (guided): при ce с dot норма x̂_0 в лоссе свободна — это уверенность
+        # модели, а в цепочку идёт одно направление на сфере радиуса товаров
+        self.sample_radius: float | None = None
 
     def time_embedding(self, tau: torch.Tensor) -> torch.Tensor:
         """τ (N,) ∈ [0, 1] → (N, d): sinusoidal от целого шага round(τ · TIME_STEPS) + MLP."""
@@ -186,12 +192,17 @@ class CosmosDenoiser(nn.Module):
         emb_t = self.time_embedding(tau)
         for block in self.blocks:
             x = block(x, ctx, emb_t)
+        if self.out_radius is not None:
+            x = F.normalize(x, dim=-1) * self.out_radius
         return x
 
     def guided(self, x: torch.Tensor, ctx: HistoryContext, tau: torch.Tensor, w: float) -> torch.Tensor:
         if w != 0.0:
             raise ValueError(f'В CosmosDenoiser нет CFG: w_cfg должен быть 0, получено {w}')
-        return self(x, ctx, tau)
+        x0 = self(x, ctx, tau)
+        if self.sample_radius is not None:
+            x0 = F.normalize(x0, dim=-1) * self.sample_radius
+        return x0
 
     def noise_like(self, ctx: HistoryContext) -> torch.Tensor:
         """Стартовый шум сэмплинга: (N, d), по строке на реальный запрос."""
@@ -216,6 +227,14 @@ class DreamRecCosmos(GenerativeRecommender):
             p_uncond=0.0, w_cfg=0.0, retrieval_metric=retrieval_metric,
             train_prefixes=train_prefixes, **loss_kwargs,
         )
+        if self.loss == 'ce':
+            radius = float(items.table.detach().norm(dim=-1).mean())
+            if self.loss_metric == 'cosine':
+                # косинусный ce учит только направление x̂_0; длина — средняя норма товаров, как у x_0 в DDPM
+                self.denoiser.out_radius = radius
+            else:
+                # ce с dot: длина x̂_0 — острота softmax, её модель выбирает сама; в цепочку — только направление
+                self.denoiser.sample_radius = radius
 
     def encode_history(self, history: torch.LongTensor, mask: torch.FloatTensor) -> HistoryContext:
         """(B, L) индексы товаров, (B, L) маска → условие с одним запросом на пользователя."""
@@ -236,6 +255,8 @@ class DreamRecCosmos(GenerativeRecommender):
             'denoiser_heads': self.denoiser.n_heads,
             'mlp_mult': self.denoiser.mlp_mult,
             'denoiser_dropout': self.denoiser.dropout,
+            **({'out_radius': self.denoiser.out_radius} if self.denoiser.out_radius is not None else {}),
+            **({'sample_radius': self.denoiser.sample_radius} if self.denoiser.sample_radius is not None else {}),
         }
 
 
@@ -325,6 +346,53 @@ if __name__ == '__main__':
     loss.backward()
     assert torch.isfinite(loss) and model.denoiser.blocks[1].mlp.down.weight.grad is not None
     print(f'infonce: loss {loss.item():.4f}  OK')
+
+    # ce: full softmax по таблице, маска товаров train, x̂_0 на сфере средней нормы товаров
+    loss_items = torch.zeros(N_ITEMS, dtype=torch.bool, device=device)     # как в train: цели всегда в маске
+    loss_items[history[mask > 0]] = True
+    loss_items[target] = True
+    assert (~loss_items).any()
+    model = build(train_prefixes=True, loss='ce', loss_metric='cosine', temperature=0.05,
+                  loss_items=loss_items).train()
+    loss = model.compute_loss(history, target, mask)
+    loss.backward()
+    assert torch.isfinite(loss) and model.denoiser.blocks[1].mlp.down.weight.grad is not None
+    r = model.denoiser.out_radius
+    assert r is not None and abs(r - model.items.table.norm(dim=-1).mean().item()) < 1e-4
+    with torch.no_grad():
+        x0 = model.denoiser(torch.randn(B, D, device=device), last_context(torch.randn(B, L, D, device=device), mask),
+                            torch.rand(B, device=device))
+    assert torch.allclose(x0.norm(dim=-1), torch.full((B,), r, device=device), rtol=1e-4)
+    logits = model._ce_logits(x0)
+    assert torch.isinf(logits[:, ~loss_items]).all() and torch.isfinite(logits[:, loss_items]).all()
+    model.eval()
+    assert torch.isfinite(model._ce_logits(x0)).all()                  # маска только на обучении
+    recs = model.recommend(history, mask, top_k=5, num_steps=7, w_cfg=0.0)
+    assert recs.shape == (B, 5)
+    print(f'ce: loss {loss.item():.4f}, маска товаров, |x̂_0| = {r:.3f}, recommend  OK')
+
+    # ce с dot: на обучении норма x̂_0 свободна, на сэмплинге (guided) — сфера средней нормы товаров
+    model = build(train_prefixes=True, loss='ce', loss_metric='dot', temperature=0.25, loss_items=loss_items).train()
+    loss = model.compute_loss(history, target, mask)
+    loss.backward()
+    assert torch.isfinite(loss) and model.denoiser.out_radius is None
+    r = model.denoiser.sample_radius
+    assert r is not None and abs(r - model.items.table.norm(dim=-1).mean().item()) < 1e-4
+    with torch.no_grad():
+        ctx_t, x_t, tau_t = last_context(torch.randn(B, L, D, device=device), mask), torch.randn(B, D, device=device), \
+            torch.rand(B, device=device)
+        free, guided = model.denoiser(x_t, ctx_t, tau_t), model.denoiser.guided(x_t, ctx_t, tau_t, 0.0)
+    assert not torch.allclose(free.norm(dim=-1), torch.full((B,), r, device=device), rtol=1e-2)
+    assert torch.allclose(guided.norm(dim=-1), torch.full((B,), r, device=device), rtol=1e-4)
+    assert torch.allclose(F.normalize(free, dim=-1), F.normalize(guided, dim=-1), atol=1e-5)
+    model.eval()
+    assert model.recommend(history, mask, top_k=5, num_steps=7, w_cfg=0.0).shape == (B, 5)
+    print(f'ce dot: loss {loss.item():.4f}, норма x̂_0 свободна, на сэмплинге |x̂_0| = {r:.3f}  OK')
+    try:
+        build(loss='mse', loss_items=loss_items)
+        raise AssertionError('loss_items без ce должен падать')
+    except ValueError:
+        pass
 
     # Autocast, как в train.py
     if device == 'cuda':

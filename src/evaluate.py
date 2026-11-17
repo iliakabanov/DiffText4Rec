@@ -298,6 +298,7 @@ def evaluate(
     exclude_seen: bool = False,
     neighbors_per_sample: int | None = None,
     new_items: torch.BoolTensor | None = None,
+    retrieval_metrics: tuple[str, ...] = (),
 ) -> dict[str, float]:
     """
     Full-rank evaluation на одном split (val или test).
@@ -319,16 +320,24 @@ def evaluate(
         exclude_seen:     убрать товары входа из выдачи и из F_u.
         neighbors_per_sample: S — выдача @K из ceil(K / S) сэмплов (см. merge_slots); None — один сэмпл.
         new_items:        (n_items,) bool на CPU — метрики по старым и новым товарам (см. group_metrics).
+        retrieval_metrics: ещё ретривалы ('dot', 'cosine', 'l2'): их метрики — с префиксом '<ретривал>/'.
+                          Все ретривалы считаются по одним и тем же запросам (сэмплам или h SASRec);
+                          метрики без префикса — по model.retrieval_metric, как и без этого аргумента.
 
     Returns:
         dict: {'HR@10': ..., 'NDCG@10': ..., 'HR@20': ..., 'NDCG@20': ...}; при targets ещё Recall@K;
-        при new_items — {'HR@K_old', 'Recall@K_old', 'HR@K_new', 'Recall@K_new', 'NewShare@K'}
+        при new_items — {'HR@K_old', 'Recall@K_old', 'HR@K_new', 'Recall@K_new', 'NewShare@K'};
+        при retrieval_metrics — ещё те же ключи с префиксами, например 'l2/Recall@50_new'
     """
     _check_slots(model, neighbors_per_sample)
+    extra = tuple(dict.fromkeys(retrieval_metrics))
+    if extra:
+        _check_retrievals(model, extra)
     model.eval()
     max_k = max(top_k_values)
 
     all_rankings: dict[int, list[torch.Tensor]] = {k: [] for k in top_k_values}
+    extra_rankings: dict[str, dict[int, list[torch.Tensor]]] = {m: {k: [] for k in top_k_values} for m in extra}
     all_targets:  list[torch.Tensor] = []
 
     iterator = tqdm(dataloader, desc='Eval', leave=False) if show_progress else dataloader
@@ -337,7 +346,17 @@ def evaluate(
         history = batch['history'].to(device)   # (B, L)
         mask    = batch['mask'].to(device)      # (B, L)
 
-        if neighbors_per_sample is not None:
+        if extra:
+            queries, table, slots = _retrieval_queries(model, history, mask, max_k, neighbors_per_sample,
+                                                       num_sample_steps, w_cfg)
+            seen = history if exclude_seen else None
+            by_metric = {m: slot_rankings(queries, table, m, slots, top_k_values, seen)
+                         for m in dict.fromkeys((model.retrieval_metric, *extra))}
+            rankings = by_metric[model.retrieval_metric]
+            for m in extra:
+                for k in top_k_values:
+                    extra_rankings[m][k].append(by_metric[m][k])
+        elif neighbors_per_sample is not None:
             samples = draw_samples(model, history, mask, math.ceil(max_k / neighbors_per_sample),
                                    num_sample_steps, w_cfg)
             rankings = slot_rankings(samples, model.items.table, model.retrieval_metric, neighbors_per_sample,
@@ -363,7 +382,39 @@ def evaluate(
     metrics: dict[str, float] = {}
     for k in top_k_values:
         metrics.update(compute_metrics(torch.cat(all_rankings[k], dim=0), targets_all, (k,), new_items))
+    for m in extra:
+        for k in top_k_values:
+            metrics.update({f'{m}/{name}': value for name, value in
+                            compute_metrics(torch.cat(extra_rankings[m][k]), targets_all, (k,), new_items).items()})
     return metrics
+
+
+RETRIEVALS = ('dot', 'cosine', 'l2')
+
+
+def _check_retrievals(model, metrics: tuple[str, ...]) -> None:
+    """Несколько ретривалов — только когда запрос и товары в одном пространстве: сэмплы или h SASRec с tie_weights."""
+    bad = [m for m in metrics if m not in RETRIEVALS]
+    if bad:
+        raise ValueError(f'eval.retrieval_metrics: неизвестные {bad}; допустимые {list(RETRIEVALS)}')
+    if not hasattr(model, 'sample') and not getattr(model, 'tie_weights', False):
+        raise ValueError(f'eval.retrieval_metrics требует генеративную модель или SASRec с tie_weights, '
+                         f'а у {type(model).__name__} выход не в пространстве товаров')
+
+
+def _retrieval_queries(model, history: torch.LongTensor, mask: torch.FloatTensor, max_k: int,
+                       neighbors_per_sample: int | None, num_sample_steps: int,
+                       w_cfg: float) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    Запросы для slot_rankings: (n_queries, B, d), таблица товаров (N, d) и мест на запрос.
+    Генеративная модель — сэмплы (как в evaluate без retrieval_metrics, тот же расход случайности),
+    SASRec — один запрос h на все max_k мест.
+    """
+    if hasattr(model, 'sample'):
+        n = math.ceil(max_k / neighbors_per_sample) if neighbors_per_sample is not None else 1
+        samples = draw_samples(model, history, mask, n, num_sample_steps, w_cfg)
+        return samples, model.items.table, neighbors_per_sample or max_k
+    return model.forward(history, mask)[None], model._item_table(), max_k
 
 
 # --------------------------------------------------------------------------- #

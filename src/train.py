@@ -55,7 +55,7 @@ import torch.nn as nn
 from builders import load_model_config
 from config import TrainConfig
 from data import build_dataloaders, new_item_mask
-from evaluate import evaluate, metric_names
+from evaluate import _check_retrievals, evaluate, metric_names
 
 EVAL_SEED = 42
 
@@ -332,6 +332,10 @@ def fit(
     n_frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
     print(f'{type(model).__name__}: trainable {sum(p.numel() for p in params):,}, frozen {n_frozen:,}')
     model_cfg = model.config()      # в чекпойнт, его читают ноутбуки анализа
+    if cfg.eval.retrieval_metrics:
+        _check_retrievals(model, cfg.eval.retrieval_metrics)    # до обучения, а не на первой валидации
+        print(f'Метрики ещё по ретривалам {list(cfg.eval.retrieval_metrics)} (с префиксом); best.pt — по '
+              f'{select_metric} с ретривалом {model.retrieval_metric} (model.retrieval_metric)')
 
     # Первая строка обоих логов — какая модель и как обучалась: весь yaml и итоговый config() модели
     run_info = json.dumps({'model': type(model).__name__,
@@ -377,7 +381,8 @@ def fit(
             return evaluate(model=model, dataloader=loader, top_k_values=cfg.eval.top_k,
                             num_sample_steps=sample_steps, w_cfg=w_cfg, device=device,
                             show_progress=True, exclude_seen=cfg.eval.exclude_seen,
-                            neighbors_per_sample=cfg.eval.neighbors_per_sample, new_items=new_items)
+                            neighbors_per_sample=cfg.eval.neighbors_per_sample, new_items=new_items,
+                            retrieval_metrics=cfg.eval.retrieval_metrics)
 
     # ------------------------------------------------------------------ #
     # Обучение

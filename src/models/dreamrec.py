@@ -34,7 +34,7 @@ from models.losses import LOSS_METRICS, future_items, infonce_loss
 from models.processes import DDPM, FlowMatching
 
 RETRIEVAL_METRICS = ('cosine', 'dot', 'l2')
-LOSSES            = ('mse', 'infonce')
+LOSSES            = ('mse', 'infonce', 'ce')
 
 
 def retrieve(oracle: torch.Tensor, items: torch.Tensor, metric: str, top_k: int) -> torch.LongTensor:
@@ -64,10 +64,13 @@ class GenerativeRecommender(nn.Module):
                           W > 1 требует train_prefixes.
         loss:             'mse' — регрессия процесса (DDPM: x̂_0 к x_0; FM: к скорости или z_1);
                           'infonce' — предсказание сети x̂_0 из зашумлённого таргета против
-                          таргета и neg_ratio случайных негативов (models.losses.infonce_loss).
-        loss_metric:      сходство x̂_0 и эмбеддингов товаров в infonce: 'dot' или 'cosine'.
+                          таргета и neg_ratio случайных негативов (models.losses.infonce_loss);
+                          'ce' — то же x̂_0, full-softmax cross-entropy по таблице товаров, как у SASRec.
+        loss_metric:      сходство x̂_0 и эмбеддингов товаров в infonce и ce: 'dot' или 'cosine'.
         neg_ratio:        число негативов на позитив (только infonce).
-        temperature:      логиты infonce = сходство / temperature.
+        temperature:      логиты infonce и ce = сходство / temperature.
+        loss_items:       (n_items,) bool — товары, которые участвуют в softmax ce (обычно — есть в train);
+                          остальные на обучении получают логит −∞. None — весь каталог. Только для ce.
     """
 
     def __init__(
@@ -85,8 +88,14 @@ class GenerativeRecommender(nn.Module):
         neg_ratio: int = 64,
         temperature: float = 1.0,
         target_window: int = 1,
+        loss_items: torch.BoolTensor | None = None,
     ):
         super().__init__()
+        if loss_items is not None:
+            if loss != 'ce':
+                raise ValueError('loss_items (маска товаров в softmax) требует loss=ce')
+            if loss_items.shape != (items.n_items,):
+                raise ValueError(f'loss_items формы {tuple(loss_items.shape)}, ожидалось ({items.n_items},)')
         if target_window < 1:
             raise ValueError(f'target_window должен быть ≥ 1, получено {target_window}')
         if target_window > 1 and not train_prefixes:
@@ -110,6 +119,7 @@ class GenerativeRecommender(nn.Module):
         self.neg_ratio   = neg_ratio
         self.temperature = temperature
         self.target_window = target_window
+        self.register_buffer('loss_items', loss_items, persistent=False)
 
     @property
     def d_emb(self) -> int:
@@ -156,8 +166,20 @@ class GenerativeRecommender(nn.Module):
         if self.loss == 'mse':
             return self.process.loss(self.denoiser, x_clean, h)
         x_hat = self.process.predict_clean(self.denoiser, x_clean, h)   # (N, d_emb)
+        if self.loss == 'ce':
+            return F.cross_entropy(self._ce_logits(x_hat), target)
         return infonce_loss(x_hat, target, self.items, self.n_items, self.neg_ratio,
                             self.loss_metric, self.temperature)
+
+    def _ce_logits(self, x_hat: torch.Tensor) -> torch.Tensor:
+        """(N, n_items) логиты ce: сходство x̂_0 со всей таблицей / temperature; на обучении вне loss_items — −∞."""
+        table = self.items.table
+        if self.loss_metric == 'cosine':
+            x_hat, table = F.normalize(x_hat, dim=-1), F.normalize(table, dim=-1)
+        logits = (x_hat @ table.T).float() / self.temperature
+        if self.training and self.loss_items is not None:
+            logits = logits.masked_fill(~self.loss_items, float('-inf'))
+        return logits
 
     @torch.no_grad()
     def sample(self, h: torch.Tensor, num_steps: int | None = None,
@@ -190,6 +212,8 @@ class GenerativeRecommender(nn.Module):
             'loss': self.loss,
             **({'loss_metric': self.loss_metric, 'neg_ratio': self.neg_ratio,
                 'temperature': self.temperature} if self.loss == 'infonce' else {}),
+            **({'loss_metric': self.loss_metric, 'temperature': self.temperature} if self.loss == 'ce' else {}),
+            **({'loss_items': int(self.loss_items.sum())} if self.loss_items is not None else {}),
         }
 
     def param_summary(self) -> dict:
