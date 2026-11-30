@@ -13,9 +13,10 @@ model:
   items:
     source: text           # текст нужен новым товарам: у ID-эмбеддингов их строки не обучены
     emb_path: ./data/processed/toys/qwen3-embedding-0.6b_text.pickle
-    use_pca: true
-    n_components: 1024      # та же размерность, что у cosmos_sasrec: отличается только пространство товаров
-    per_component_whitening: false    # для Qwen whitening не вредит, в отличие от SASRec
+    preprocess:
+      center: true
+      pca: 1024   # та же размерность, что у cosmos_sasrec: отличается только пространство товаров
+      scale_std: global   # для Qwen whitening не вредит, в отличие от SASRec
     whitening_cache: ./data/processed/toys/whitening_cache_qwen.npz   # кэш не проверяет эмбеддинги — свой на каждый источник
 
   # энкодер истории

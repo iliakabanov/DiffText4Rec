@@ -36,6 +36,20 @@ Retrieval делается в PCA-пространстве — эффектив�
 
 apply_whitening, inverse_whitening и I/O работают с обоими режимами
 прозрачно: scale формы (1,) или (n_components,) — broadcasting справляется.
+
+Предобработка таблицы товаров в моделях (preprocess_items)
+-----------------------------------------------------------
+Три независимых шага, каждый включается в конфиге отдельно (секция preprocess):
+
+    center:    true — вычесть среднее по товарам; false — нет;
+    pca:       k — проекция на топ-k главных компонент; null — без проекции;
+    scale_std: global — поделить на один std; per_component — каждую координату на свой std; none — нет.
+
+Порядок: центрирование → проекция → масштаб. Базис PCA всегда считается по центрированным данным (это
+главные оси ковариации), а при center: false на него проецируются нецентрированные эмбеддинги. std тоже
+не зависит от центрирования: это разброс координаты вокруг её среднего, global — √(среднее дисперсий
+координат). При center: true, pca: k, scale_std: global | per_component получается прежний
+apply_whitening(compute_whitening(...)), при center: false, pca: null, scale_std: none — сырые эмбеддинги.
 """
 
 from __future__ import annotations
@@ -301,6 +315,57 @@ def load_or_compute_whitening(
     save_whitening(path, mu, V, scale)
     print(f'Cached to: {path}')
     return mu, V, scale
+
+
+# --------------------------------------------------------------------------- #
+# Предобработка таблицы товаров: центрирование, PCA и масштаб по отдельности
+# --------------------------------------------------------------------------- #
+
+SCALE_STD = ('global', 'per_component', 'none')
+
+
+def check_preprocess(pca: int | None, scale_std: str, dim: int | None = None) -> None:
+    """Проверка параметров preprocess_items; dim — размерность сырых эмбеддингов, если уже известна."""
+    if scale_std not in SCALE_STD:
+        raise ValueError(f'scale_std должен быть одним из {SCALE_STD}, получено {scale_std!r}')
+    if pca is not None and (pca < 1 or (dim is not None and pca > dim)):
+        raise ValueError(f'pca должен быть в [1, {dim if dim is not None else "D"}] или null, получено {pca}')
+
+
+def preprocess_items(
+    emb_raw: np.ndarray,
+    center: bool,
+    pca: int | None,
+    scale_std: str,
+    cache_base: str | Path | None,
+    eps: float = 1e-8,
+) -> np.ndarray:
+    """
+    Таблица товаров (N, D) → (N, pca или D) float32: центрирование, проекция PCA и масштаб — каждый шаг
+    по своему флагу (см. docstring модуля). Статистики считаются по всем строкам emb_raw.
+
+    cache_base нужен только при pca: из кэша берутся mu и V (файл <cache_base>_k<pca>_pc.npz
+    load_or_compute_whitening; его scale не используется — std считается здесь, это дёшево).
+    """
+    check_preprocess(pca, scale_std, emb_raw.shape[1])
+    if pca is not None and cache_base is None:
+        raise ValueError('при pca нужен whitening_cache')
+
+    e = emb_raw.astype(np.float64)
+    if pca is not None:
+        mu, V, _ = load_or_compute_whitening(emb_raw, pca, cache_base, per_component=True)
+        mu, V = mu.astype(np.float64), V.astype(np.float64)
+    else:
+        mu, V = e.mean(axis=0), None
+
+    x = e - mu if center else e
+    if V is not None:
+        x = x @ V
+    if scale_std != 'none':
+        var = x.var(axis=0)                       # вокруг среднего координаты: от center не зависит
+        scale = np.sqrt(var) if scale_std == 'per_component' else np.sqrt(var.mean())
+        x = x / (scale + eps)
+    return x.astype(np.float32)
 
 
 # --------------------------------------------------------------------------- #

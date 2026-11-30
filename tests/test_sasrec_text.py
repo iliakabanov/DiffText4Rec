@@ -26,8 +26,8 @@ def config(tmp_path):
             'seed': 0, 'model_type': 'sasrec_text',
             'data': {'data_dir': str(tmp_path), 'padding_idx': N_ITEMS, 'n_items': N_ITEMS, 'batch_size': 4,
                      'num_workers': 0, 'max_seq_len': 6},
-            'model': {'items': {'source': 'text', 'emb_path': str(tmp_path / 'emb.pickle'), 'use_pca': True,
-                                'n_components': D, 'per_component_whitening': True,
+            'model': {'items': {'source': 'text', 'emb_path': str(tmp_path / 'emb.pickle'),
+                                'preprocess': {'center': True, 'pca': D, 'scale_std': 'per_component'},
                                 'whitening_cache': str(tmp_path / 'wh.npz'), **items},
                       'n_heads': 2, 'n_layers': 1, 'd_ff': 8, 'dropout': 0.0, 'loss': 'ce', 'neg_ratio': 4,
                       'temperature': 1.0, 'retrieval_metric': 'dot', 'train_prefixes': True, 'loss_metric': 'dot'},
@@ -112,5 +112,20 @@ def test_mse_requires_frozen_external_table():
 
 def test_learned_source_is_rejected(config):
     with pytest.raises(ValueError, match='sasrec_text'):
-        config(source='learned', emb_path=None, use_pca=None, n_components=None, per_component_whitening=None,
-               whitening_cache=None, d_emb=D)
+        config(source='learned', emb_path=None, preprocess=None, whitening_cache=None, d_emb=D)
+
+
+def test_whitening_cache_only_with_pca(config):
+    """whitening_cache — кэш базиса PCA: без pca он лишний, с pca обязателен."""
+    no_pca = {'center': True, 'pca': None, 'scale_std': 'global'}
+    with pytest.raises(ValueError, match='лишние поля'):
+        config(preprocess=no_pca)
+    assert config(preprocess=no_pca, whitening_cache=None).d_model == D_RAW
+    with pytest.raises(ValueError, match='нет полей'):
+        config(whitening_cache=None)
+
+
+def test_preprocess_keys_are_required(config):
+    """Все три ключа preprocess обязательны: pca: null пишется явно."""
+    with pytest.raises(ValueError, match='нет ключей'):
+        config(preprocess={'center': True, 'scale_std': 'none'}, whitening_cache=None)

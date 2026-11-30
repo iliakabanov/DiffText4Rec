@@ -221,14 +221,27 @@ def build_dreamrec(cfg: DreamRecConfig) -> DreamRec:
 
 
 # --------------------------------------------------------------------------- #
+# Предобработка замороженной таблицы товаров — секция preprocess (whitening.preprocess_items)
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class ItemPreprocessConfig:
+    center:    bool          # true — вычесть среднее по товарам
+    pca:       int | None    # k — проекция на топ-k главных компонент; null — без проекции
+    scale_std: str           # global — один std на все координаты; per_component — свой у каждой; none — без масштаба
+
+
+def _preprocess_kwargs(p: ItemPreprocessConfig) -> dict:
+    return dict(center=p.center, pca=p.pca, scale_std=p.scale_std)
+
+
+# --------------------------------------------------------------------------- #
 # DreamRecText — DreamRec на замороженных текстовых эмбеддингах (TEM)
 # --------------------------------------------------------------------------- #
 
 @dataclass
 class DreamRecTextModelConfig:
-    use_pca:                 bool     # false — сырые TEM 3072d
-    n_components:            int      # игнорируется при use_pca: false
-    per_component_whitening: bool     # true — Var(E)=I по каждой компоненте; false — глобальный std
+    preprocess:              ItemPreprocessConfig   # центрирование, PCA и масштаб TEM; кэш PCA — data.whitening_cache
     n_heads:                 int
     d_ff:                    int
     dropout:                 float
@@ -257,9 +270,7 @@ def build_dreamrec_text(cfg: DreamRecTextConfig) -> DreamRecText:
     return _tag_shuffle(DreamRecText(
         item_embeddings_raw=emb_raw,
         padding_idx=cfg.data.padding_idx,
-        use_pca=m.use_pca,
-        n_components=m.n_components,
-        per_component_whitening=m.per_component_whitening,
+        **_preprocess_kwargs(m.preprocess),
         whitening_cache=cfg.data.whitening_cache,
         n_heads=m.n_heads,
         n_layers=m.n_layers,
@@ -282,9 +293,7 @@ def build_dreamrec_text(cfg: DreamRecTextConfig) -> DreamRecText:
 
 @dataclass
 class DreamRecFMTextModelConfig:
-    use_pca:                 bool     # false — сырые TEM 3072d
-    n_components:            int      # игнорируется при use_pca: false
-    per_component_whitening: bool     # true — Var(E)=I по каждой компоненте; false — глобальный std
+    preprocess:              ItemPreprocessConfig   # центрирование, PCA и масштаб TEM; кэш PCA — data.whitening_cache
     n_heads:                 int
     d_ff:                    int
     dropout:                 float
@@ -312,9 +321,7 @@ def build_dreamrec_fm_text(cfg: DreamRecFMTextConfig) -> DreamRecFMText:
     return _tag_shuffle(DreamRecFMText(
         item_embeddings_raw=emb_raw,
         padding_idx=cfg.data.padding_idx,
-        use_pca=m.use_pca,
-        n_components=m.n_components,
-        per_component_whitening=m.per_component_whitening,
+        **_preprocess_kwargs(m.preprocess),
         whitening_cache=cfg.data.whitening_cache,
         n_heads=m.n_heads,
         n_layers=m.n_layers,
@@ -401,11 +408,8 @@ class CosmosItemsConfig:
     d_emb:             int | None = None   # только learned
     emb_path:          str | None = None   # только text
     sasrec_checkpoint: str | None = None   # только sasrec
-    # только text и sasrec, смысл — как у DreamRecText
-    use_pca:                 bool | None = None
-    n_components:            int | None = None
-    per_component_whitening: bool | None = None
-    whitening_cache:         str | None = None   # кэш не проверяет эмбеддинги — свой на каждый источник
+    preprocess:        ItemPreprocessConfig | None = None   # только text и sasrec
+    whitening_cache:   str | None = None   # только при preprocess.pca; кэш не проверяет эмбеддинги — свой на каждый источник
 
 
 @dataclass
@@ -440,21 +444,25 @@ class CosmosConfig(TrainConfig):
     model: CosmosModelConfig
 
 
-_PCA_FIELDS = {'use_pca', 'n_components', 'per_component_whitening', 'whitening_cache'}
 _COSMOS_ITEM_FIELDS = {
     'learned': {'d_emb'},
-    'text':    {'emb_path'} | _PCA_FIELDS,
-    'sasrec':  {'sasrec_checkpoint'} | _PCA_FIELDS,
+    'text':    {'emb_path', 'preprocess'},
+    'sasrec':  {'sasrec_checkpoint', 'preprocess'},
 }
 
 
 def _cosmos_items(cfg: CosmosConfig) -> ItemEmbedding:
-    """Эмбеддинги товаров по model.items: в yaml заданы все поля своего источника и только они."""
+    """
+    Эмбеддинги товаров по model.items: в yaml заданы все поля своего источника и только они;
+    whitening_cache — только при preprocess.pca (кэш базиса PCA).
+    """
     i, d = cfg.model.items, cfg.data
     if i.source not in _COSMOS_ITEM_FIELDS:
         raise ValueError(f'model.items.source должен быть одним из {list(_COSMOS_ITEM_FIELDS)}, получено {i.source!r}')
-    needed   = _COSMOS_ITEM_FIELDS[i.source]
-    optional = set().union(*_COSMOS_ITEM_FIELDS.values())
+    needed   = set(_COSMOS_ITEM_FIELDS[i.source])
+    if i.preprocess is not None and i.preprocess.pca is not None:
+        needed.add('whitening_cache')
+    optional = set().union(*_COSMOS_ITEM_FIELDS.values(), {'whitening_cache'})
     given    = {name for name in optional if getattr(i, name) is not None}
     if given != needed:
         raise ValueError(f'model.items при source={i.source}: нет полей {sorted(needed - given)}, '
@@ -468,8 +476,8 @@ def _cosmos_items(cfg: CosmosConfig) -> ItemEmbedding:
     print(f'Item embeddings ({i.source}): {emb.shape}')
     if emb.shape[0] != d.n_items:
         raise ValueError(f'В эмбеддингах {emb.shape[0]} строк, а в конфиге n_items={d.n_items}')
-    items = ItemEmbedding.text(emb, d.padding_idx, i.use_pca, i.n_components,
-                               i.per_component_whitening, i.whitening_cache)
+    items = ItemEmbedding.text(emb, d.padding_idx, **_preprocess_kwargs(i.preprocess),
+                               whitening_cache=i.whitening_cache)
     items.info['item_embedding'] = i.source
     return items
 

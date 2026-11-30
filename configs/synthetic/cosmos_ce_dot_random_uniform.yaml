@@ -13,10 +13,10 @@ model:
   items:                   # та же таблица, что у cosmos_random_uniform и sasrec_text_random_uniform
     source: text
     emb_path: ./data/processed/synthetic_random_uniform/item_embeddings.pickle   # сфера радиуса √64 = 8
-    use_pca: false         # эмбеддинги генератора как есть
-    n_components: 64       # при use_pca: false не используются, но поля обязательны
-    per_component_whitening: false
-    whitening_cache: ./data/processed/synthetic_random_uniform/whitening_unused.npz
+    preprocess:   # эмбеддинги генератора как есть
+      center: false
+      pca: null
+      scale_std: none
 
   # энкодер истории
   n_heads: 2

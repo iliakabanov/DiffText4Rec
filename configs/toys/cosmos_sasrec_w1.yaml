@@ -13,9 +13,10 @@ model:
   items:
     source: sasrec         # learned — обучаемые с нуля; text — из emb_path; sasrec — таблица из чекпойнта SASRec
     sasrec_checkpoint: ./checkpoints/toys/sasrec_w1/best.pt   # обучен только на train-пользователях
-    use_pca: true
-    n_components: 512      # ≤ d_model SASRec
-    per_component_whitening: false   # true раздувает шумовые направления
+    preprocess:
+      center: true
+      pca: 512   # ≤ d_model SASRec
+      scale_std: global   # per_component раздувает шумовые направления
     whitening_cache: ./data/processed/toys/whitening_cache_sasrec_w1.npz   # кэш не проверяет эмбеддинги — свой на каждый источник
 
   # энкодер истории

@@ -19,8 +19,11 @@ fit():
       на допустимое множество, см. models.components.DeltaItemEmbedding);
     - при optimizer.ema_decay — EMA обучаемых весов (класс EMA): валидация, best.pt и тест
       идут по усреднённым весам, а метрики сырых весов пишутся в log_val.csv как raw_*;
-    - каждые eval.every_epochs эпох: val loss, метрики, строка в log_val.csv,
-      best.pt (по val-метрике eval.select_metric, по умолчанию NDCG@20) и latest.pt;
+    - каждые eval.every_epochs эпох: val loss (вся история → первый ответ, без префиксов истории —
+      см. _mean_loss), метрики, строка в log_val.csv,
+      best.pt (по eval.select_metric, по умолчанию NDCG@20: метрика основного ретривала, метрика другого
+      ретривала с префиксом вроде cosine/Recall@50_new или val_loss — по минимуму; см. selectable_metrics)
+      и latest.pt;
     - продолжение с latest.pt, если он есть;
     - финальный тест на best.pt, если в data_dir есть test_data.df.
 
@@ -55,9 +58,10 @@ import torch.nn as nn
 from builders import load_model_config
 from config import TrainConfig
 from data import build_dataloaders, new_item_mask
-from evaluate import _check_retrievals, evaluate, metric_names
+from evaluate import _check_retrievals, batch_targets, evaluate, metric_names
 
 EVAL_SEED = 42
+CUDA_MEMORY_FRACTION = 0.85   # доля VRAM под кэш аллокатора PyTorch (см. fit)
 
 # weight_decay у них означает разное:
 #   adam  — L2: wd·θ прибавляется к градиенту и нормируется Adam вместе с ним. У редко
@@ -161,6 +165,33 @@ def _raw_keys(metric_names: Iterable[str]) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Выбор лучшей эпохи (eval.select_metric)
+# --------------------------------------------------------------------------- #
+
+VAL_LOSS = 'val_loss'      # единственный критерий, у которого меньше — лучше
+
+
+def selectable_metrics(cfg: TrainConfig) -> list[str]:
+    """
+    Что можно указать в eval.select_metric: метрики основного ретривала (model.retrieval_metric),
+    те же метрики других ретривалов из eval.retrieval_metrics с префиксом ('cosine/Recall@50_new')
+    и val_loss.
+    """
+    base = metric_names(cfg.eval.top_k, cfg.eval.item_groups)
+    prefixed = [f'{r}/{name}' for r in dict.fromkeys(cfg.eval.retrieval_metrics) for name in base]
+    return base + prefixed + [VAL_LOSS]
+
+
+def _is_better(value: float, best: float, metric: str) -> bool:
+    return value < best if metric == VAL_LOSS else value > best
+
+
+def _worst(metric: str) -> float:
+    """Начальное «лучшее» значение: первая же валидация его улучшит."""
+    return float('inf') if metric == VAL_LOSS else float('-inf')
+
+
+# --------------------------------------------------------------------------- #
 # Логи и чекпойнты
 # --------------------------------------------------------------------------- #
 
@@ -226,7 +257,7 @@ def _resume(out_dir: Path, model: nn.Module, optimizer, scheduler, ema: EMA | No
     """Продолжение с latest.pt. Возвращает (эпоха, шаг, лучшее значение select_metric на val)."""
     latest = out_dir / 'latest.pt'
     if not latest.exists():
-        return 0, 0, 0.0
+        return 0, 0, _worst(select_metric)
 
     ckpt = torch.load(latest, map_location=device)
     # load_state_dict перезаписал бы флаг decoupled_weight_decay из чекпойнта, и Adam
@@ -249,10 +280,17 @@ def _resume(out_dir: Path, model: nn.Module, optimizer, scheduler, ema: EMA | No
             print(f'EMA decay меняется с {ckpt["ema_state"]["decay"]} на {ema.decay}')
         ema.load_state_dict(ckpt['ema_state'])
 
-    # Лучшую метрику берём из best.pt — иначе первая же валидация перезапишет best.pt
+    # Лучшую метрику берём из best.pt — иначе первая же валидация перезапишет best.pt.
+    # Если в best.pt её нет (критерий сменили или чекпойнт старый, без val_loss), best.pt будет
+    # перезаписан на первой же валидации — по новому критерию
     best = out_dir / 'best.pt'
-    best_score = (torch.load(best, map_location='cpu', mmap=True)['metrics'].get(select_metric, 0.0)
-                  if best.exists() else 0.0)
+    best_score = _worst(select_metric)
+    if best.exists():
+        saved = torch.load(best, map_location='cpu', mmap=True)['metrics']
+        if select_metric in saved:
+            best_score = saved[select_metric]
+        else:
+            print(f'В {best} нет {select_metric}: best.pt перезапишется на первой валидации')
     print(f'Resumed from epoch {ckpt["epoch"]}, step {ckpt["step"]}, '
           f'best val {select_metric} {best_score:.4f}')
     return ckpt['epoch'], ckpt['step'], best_score
@@ -269,14 +307,45 @@ def _warmup(warmup_steps: int) -> Callable[[int], float]:
     return lr_lambda
 
 
+@contextmanager
+def _last_position_only(model: nn.Module):
+    """На время блока лосс модели — только по последней позиции (вся история → цель), без префиксов."""
+    old = getattr(model, 'train_prefixes', None)
+    if old is not None:
+        model.train_prefixes = False
+    try:
+        yield
+    finally:
+        if old is not None:
+            model.train_prefixes = old
+
+
 @torch.no_grad()
-def _mean_loss(model: nn.Module, loader, device: torch.device, use_amp: bool) -> float:
-    total = 0.0
-    for batch in loader:
-        history, mask, target = (batch[k].to(device) for k in ('history', 'mask', 'target'))
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            total += model.compute_loss(history, target, mask).item()
-    return total / len(loader)
+def _mean_loss(model: nn.Module, loader, device: torch.device, use_amp: bool, exclude_seen: bool) -> float:
+    """
+    Val loss: вся история строки → её первый ответ (первый товар F_u из колонки targets, иначе target),
+    одно слагаемое на строку, среднее по строкам. Префиксы истории в него не входят даже при
+    train_prefixes: на временном сплите (split_temporal) история val-пользователя — та же, что у него
+    в train, и её префиксы — обучающие пары (было 94,5 % слагаемых). exclude_seen — как в метриках:
+    ответы, которые есть во входе, пропускаются, берётся первый из оставшихся.
+    """
+    total, n = 0.0, 0
+    with _last_position_only(model):
+        for batch in loader:
+            history, mask = batch['history'].to(device), batch['mask'].to(device)
+            targets = batch_targets(batch, history, exclude_seen)
+            if targets.dim() == 1:
+                targets = targets[:, None]
+            valid = targets >= 0
+            rows = valid.any(dim=1)
+            if not rows.any():
+                continue
+            first = targets.gather(1, valid.int().argmax(dim=1, keepdim=True)).squeeze(1)   # первый ответ
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                loss = model.compute_loss(history[rows], first[rows], mask[rows])
+            total += loss.item() * int(rows.sum())
+            n += int(rows.sum())
+    return total / n
 
 
 def fit(
@@ -291,12 +360,19 @@ def fit(
         build_model: cfg -> модель; вызывается после set_seed и создания лоадеров.
     """
     select_metric = cfg.eval.select_metric
-    available = metric_names(cfg.eval.top_k, cfg.eval.item_groups)
+    available = selectable_metrics(cfg)
     if select_metric not in available:
-        raise ValueError(f'eval.select_metric={select_metric!r} не считается при top_k={list(cfg.eval.top_k)} '
-                         f'и item_groups={cfg.eval.item_groups}; доступны {available}')
+        raise ValueError(f'eval.select_metric={select_metric!r} не считается при top_k={list(cfg.eval.top_k)}, '
+                         f'item_groups={cfg.eval.item_groups} и retrieval_metrics={list(cfg.eval.retrieval_metrics)}; '
+                         f'доступны {available}')
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if device.type == 'cuda':
+        # Потолок кэша аллокатора. На Windows (WDDM) драйвер не даёт OOM, а молча выносит память сверх VRAM
+        # в общую ОЗУ: у COSMOS с ce кэш дорастал до 8.7 ГБ при 8 ГБ VRAM (живых тензоров 4.4 ГБ) — эпоха
+        # шла вдвое медленнее. С потолком аллокатор, упёршись в него, сначала освобождает кэш и только потом
+        # падает с OOM — это случится, лишь если живым тензорам действительно не хватит места.
+        torch.cuda.set_per_process_memory_fraction(CUDA_MEMORY_FRACTION)   # текущее устройство
     print(f'Device: {device}, seed: {cfg.seed}')
     set_seed(cfg.seed)   # до создания модели и лоадеров
 
@@ -374,7 +450,7 @@ def fit(
         # Засеян, как и сэмплинг: не расходует поток случайности обучения, поэтому траектория
         # не зависит от того, сколько раз считается val loss (с EMA — дважды)
         with seeded(EVAL_SEED, device):
-            return _mean_loss(model, val_loader, device, use_amp)
+            return _mean_loss(model, val_loader, device, use_amp, cfg.eval.exclude_seen)
 
     def run_eval(loader) -> dict[str, float]:
         with seeded(EVAL_SEED, device):
@@ -431,16 +507,17 @@ def fit(
         with ema_weights():
             val_loss = run_val_loss()
             metrics  = run_eval(val_loader)
-            if metrics[select_metric] > best_score:
-                best_score = metrics[select_metric]
-                save_checkpoint(out_dir / 'best.pt', metrics=metrics, **ckpt)
+            scored   = {**metrics, VAL_LOSS: val_loss}       # в чекпойнты — вместе с val loss
+            if _is_better(scored[select_metric], best_score, select_metric):
+                best_score = scored[select_metric]
+                save_checkpoint(out_dir / 'best.pt', metrics=scored, **ckpt)
                 print(f'New best {select_metric}: {best_score:.4f} — saved best.pt')
         model.train()
 
         print(f'Val loss: {val_loss:.4f} | {metrics}' + (' (EMA)' if ema is not None else ''))
         val_logger.log({'epoch': epoch + 1, 'step': step, 'val_loss': round(val_loss, 6),
                         **metrics, **raw})
-        save_checkpoint(out_dir / 'latest.pt', metrics=metrics, **ckpt,
+        save_checkpoint(out_dir / 'latest.pt', metrics=scored, **ckpt,
                         optimizer=optimizer, scheduler=scheduler)
         print()
 

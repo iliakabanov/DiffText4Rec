@@ -13,9 +13,10 @@ model:
   items:                   # замороженная таблица ID-SASRec: в ней моды двухмодальных уже слиты (A–B сближены)
     source: sasrec
     sasrec_checkpoint: ./checkpoints/synthetic/sasrec_between_oldtest/latest.pt   # сначала обучить sasrec_between_oldtest
-    use_pca: true          # поворот + центрирование + один глобальный std: дисперсия координаты ≈ 1, как у шума
-    n_components: 64       # = d_model SASRec: размерность не сжимается
-    per_component_whitening: false   # whitening по компонентам ломает соседей SASRec-эмбеддингов
+    preprocess:   # поворот + центрирование + один глобальный std: дисперсия координаты ≈ 1, как у шума
+      center: true
+      pca: 64   # = d_model SASRec: размерность не сжимается
+      scale_std: global   # whitening по компонентам ломает соседей SASRec-эмбеддингов
     whitening_cache: ./data/processed/synthetic_between_oldtest/whitening_cache_sasrec.npz   # кэш не сверяется с чекпойнтом: после переобучения SASRec удалить
 
   # энкодер истории

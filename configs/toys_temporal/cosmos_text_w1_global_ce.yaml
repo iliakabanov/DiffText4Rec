@@ -13,9 +13,10 @@ model:
   items:
     source: text           # текст нужен новым товарам: у ID-эмбеддингов их строки не обучены
     emb_path: ./data/processed/toys/qwen3-embedding-0.6b_text.pickle
-    use_pca: true
-    n_components: 1024
-    per_component_whitening: false    # global, как у cosmos_text_w1_global
+    preprocess:
+      center: true
+      pca: 1024
+      scale_std: global   # global, как у cosmos_text_w1_global
     whitening_cache: ./data/processed/toys/whitening_cache_qwen.npz
 
   # энкодер истории

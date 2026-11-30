@@ -63,7 +63,9 @@ class EvalConfig:
     exclude_seen:     bool = False        # true — товары входа убираются из выдачи и из F_u (нужна колонка targets)
     neighbors_per_sample: int | None = None   # S: мест на сэмпл; для @N считается ceil(N / S) сэмплов; null — один сэмпл
     item_groups:      bool = False        # true — только HR@K и Recall@K по старым и новым товарам (_old, _new) и NewShare@K
-    select_metric:    str = 'NDCG@20'     # по какой val-метрике выбирается best.pt (ретривал — model.retrieval_metric)
+    select_metric:    str = 'NDCG@20'     # по чему выбирается best.pt: метрика (ретривал — model.retrieval_metric),
+                                          # она же с префиксом ретривала из retrieval_metrics ('cosine/Recall@50_new')
+                                          # или val_loss (по минимуму); список — train.selectable_metrics
     retrieval_metrics: tuple[str, ...] = ()   # ещё метрики по этим ретривалам (dot, cosine, l2) с префиксом 'dot/' и т. п.;
                                               # по тем же сэмплам, что и основные; () — только model.retrieval_metric
 

@@ -10,7 +10,7 @@ data:
   max_seq_len: 49          # окно истории; = seq_size из data_statis.df, длиннее историй в данных нет
 
 model:
-  d_model: 512
+  d_model: 1024
   n_heads: 2
   n_layers: 1
   d_ff: 512
@@ -43,4 +43,4 @@ eval:
 
 output:
   dir: ./checkpoints/toys_temporal
-  run_name: sasrec_w1
+  run_name: sasrec_1024d

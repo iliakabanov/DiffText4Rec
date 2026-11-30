@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.sasrec import SASRecBlock, causal_attn_mask
-from whitening import apply_whitening, load_or_compute_whitening
+from whitening import apply_whitening, load_or_compute_whitening, preprocess_items
 
 TIME_STEPS = 1000
 
@@ -63,7 +63,8 @@ class ItemEmbedding(nn.Module):
     Таблица эмбеддингов товаров (N_items + 1, d_emb); последняя строка — нулевой padding.
 
     Создаётся через learned() — обучаемые с нуля (DreamRec) — или text() — замороженные
-    текстовые эмбеддинги, опционально после PCA + whitening (DreamRecText, DreamRecFMText).
+    текстовые эмбеддинги после центрирования, PCA и масштаба, каждое по своему флагу
+    (DreamRecText, DreamRecFMText, DreamRecCosmos, SASRecText).
     """
 
     def __init__(self, weight: torch.Tensor, padding_idx: int, trainable: bool, info: dict):
@@ -88,28 +89,19 @@ class ItemEmbedding(nn.Module):
         cls,
         emb_raw: np.ndarray,
         padding_idx: int,
-        use_pca: bool,
-        n_components: int,
-        per_component_whitening: bool,
-        whitening_cache: str | Path,
+        center: bool,
+        pca: int | None,
+        scale_std: str,
+        whitening_cache: str | Path | None,
     ) -> ItemEmbedding:
         """
-        Замороженные текстовые эмбеддинги (N_items, D_raw).
-
-        use_pca=True  — PCA до n_components + whitening (per_component_whitening:
-                        Var = I по каждой компоненте, иначе один глобальный std);
-        use_pca=False — сырые эмбеддинги как есть.
+        Замороженные текстовые эмбеддинги (N_items, D_raw) после предобработки whitening.preprocess_items:
+        center — вычесть среднее; pca — проекция на топ-pca компонент (None — без неё);
+        scale_std — global, per_component или none. whitening_cache нужен только при pca.
         """
-        if use_pca:
-            mu, V, scale = load_or_compute_whitening(
-                emb_raw, n_components, whitening_cache, per_component_whitening,
-            )
-            emb = apply_whitening(emb_raw.astype(np.float32), mu, V, scale)
-        else:
-            emb = emb_raw.astype(np.float32)
+        emb = preprocess_items(emb_raw, center, pca, scale_std, whitening_cache)
         weight = torch.from_numpy(np.vstack([emb, np.zeros((1, emb.shape[1]), dtype=np.float32)]))
-        info = {'item_embedding': 'text', 'use_pca': use_pca,
-                'per_component_whitening': per_component_whitening if use_pca else None}
+        info = {'item_embedding': 'text', 'center': center, 'pca': pca, 'scale_std': scale_std}
         return cls(weight, padding_idx, trainable=False, info=info)
 
     def forward(self, idx: torch.LongTensor) -> torch.Tensor:

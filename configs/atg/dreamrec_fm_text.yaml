@@ -12,9 +12,10 @@ data:
   max_seq_len: 10
 
 model:
-  use_pca: true                    # false = raw 3072d TEM (медленнее), true = PCA n_components
-  n_components: 3072                # игнорируется если use_pca: false
-  per_component_whitening: True   # true = Var(E)=I точно (метод авторов); false = глобальный std
+  preprocess:
+    center: true
+    pca: 3072
+    scale_std: per_component   # Var(E)=I точно (метод авторов)
   n_heads: 4
   n_layers: 1            # число SASRec-блоков в энкодере истории
   d_ff: 1024

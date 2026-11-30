@@ -247,13 +247,13 @@ class DreamRec(GenerativeRecommender):
 class DreamRecText(GenerativeRecommender):
     """DreamRec на замороженных текстовых эмбеддингах товаров (TEM), процесс — DDPM."""
 
-    def __init__(self, *, item_embeddings_raw: np.ndarray, padding_idx: int, use_pca: bool,
-                 n_components: int, per_component_whitening: bool, whitening_cache: str | Path,
+    def __init__(self, *, item_embeddings_raw: np.ndarray, padding_idx: int, center: bool,
+                 pca: int | None, scale_std: str, whitening_cache: str | Path | None,
                  n_heads: int, d_ff: int, dropout: float, max_seq_len: int,
                  T: int, beta_schedule: str, p_uncond: float, w_cfg: float, retrieval_metric: str,
                  train_prefixes: bool = False, n_layers: int = 1, **loss_kwargs):
-        items = ItemEmbedding.text(item_embeddings_raw, padding_idx, use_pca, n_components,
-                                   per_component_whitening, whitening_cache)
+        items = ItemEmbedding.text(item_embeddings_raw, padding_idx, center, pca, scale_std,
+                                   whitening_cache)
         super().__init__(
             items=items,
             encoder=HistoryEncoder(items.d_emb, n_heads, d_ff, dropout, max_seq_len, n_layers),
@@ -267,13 +267,13 @@ class DreamRecText(GenerativeRecommender):
 class DreamRecFMText(GenerativeRecommender):
     """DreamRecText с Flow Matching вместо DDPM."""
 
-    def __init__(self, *, item_embeddings_raw: np.ndarray, padding_idx: int, use_pca: bool,
-                 n_components: int, per_component_whitening: bool, whitening_cache: str | Path,
+    def __init__(self, *, item_embeddings_raw: np.ndarray, padding_idx: int, center: bool,
+                 pca: int | None, scale_std: str, whitening_cache: str | Path | None,
                  n_heads: int, d_ff: int, dropout: float, max_seq_len: int, prediction: str,
                  p_uncond: float, w_cfg: float, retrieval_metric: str,
                  train_prefixes: bool = False, n_layers: int = 1, **loss_kwargs):
-        items = ItemEmbedding.text(item_embeddings_raw, padding_idx, use_pca, n_components,
-                                   per_component_whitening, whitening_cache)
+        items = ItemEmbedding.text(item_embeddings_raw, padding_idx, center, pca, scale_std,
+                                   whitening_cache)
         super().__init__(
             items=items,
             encoder=HistoryEncoder(items.d_emb, n_heads, d_ff, dropout, max_seq_len, n_layers),
@@ -335,16 +335,15 @@ if __name__ == '__main__':
                                           **common),
             'DreamRec (замор.)': DreamRec(n_items=N_ITEMS, d_emb=D, T=50, beta_schedule='exp', freeze_items=True,
                                           **common),
-            'DreamRecText (pca)': DreamRecText(item_embeddings_raw=emb_raw, use_pca=True, n_components=D,
-                                               per_component_whitening=True,
+            'DreamRecText (pca)': DreamRecText(item_embeddings_raw=emb_raw, center=True, pca=D,
+                                               scale_std='per_component',
                                                whitening_cache=Path(tmp) / 'wh.npz', T=50,
                                                beta_schedule='exp', **common),
-            'DreamRecText (raw)': DreamRecText(item_embeddings_raw=emb_raw, use_pca=False, n_components=D,
-                                               per_component_whitening=True,
-                                               whitening_cache=Path(tmp) / 'wh.npz', T=50,
+            'DreamRecText (raw)': DreamRecText(item_embeddings_raw=emb_raw, center=False, pca=None,
+                                               scale_std='none', whitening_cache=None, T=50,
                                                beta_schedule='linear', **common),
             **{f'DreamRecFMText ({pred})': DreamRecFMText(
-                item_embeddings_raw=emb_raw, use_pca=True, n_components=D, per_component_whitening=False,
+                item_embeddings_raw=emb_raw, center=True, pca=D, scale_std='global',
                 whitening_cache=Path(tmp) / 'wh.npz', prediction=pred, **common)
                for pred in ('velocity', 'x1')},
             **{f'DreamRecAlphaFuse ({fusion})': DreamRecAlphaFuse(
