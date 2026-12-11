@@ -43,9 +43,9 @@ optimizer:
 eval:
   every_epochs: 5
   top_k: [50]
-  item_groups: true        # только HR и Recall, отдельно по старым (были в train) и новым товарам; NewShare@50 — доля новых в выдаче
+  item_groups: true        # HR@50, Recall@50 по всем ответам и Recall@50 по старым и новым товарам
   select_metric: Recall@50_new   # best.pt — по новым товарам и ретривалу model.retrieval_metric
-  retrieval_metrics: [dot, cosine, l2]   # те же метрики по каждому ретривалу (dot/…, cosine/…, l2/…) — одинаково во всей сетке
+  retrieval_metrics: [cosine, l2]   # только Recall@50 по каждому (основной ретривал dot — полный набор)
   exclude_seen: false      # товары входа убираются из выдачи и из F_u
 
 output:

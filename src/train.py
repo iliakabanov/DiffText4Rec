@@ -58,7 +58,7 @@ import torch.nn as nn
 from builders import load_model_config
 from config import TrainConfig
 from data import build_dataloaders, new_item_mask
-from evaluate import _check_retrievals, batch_targets, evaluate, metric_names
+from evaluate import _check_retrievals, batch_targets, evaluate, metric_names, retrieval_metric_names
 
 EVAL_SEED = 42
 CUDA_MEMORY_FRACTION = 0.85   # доля VRAM под кэш аллокатора PyTorch (см. fit)
@@ -174,12 +174,10 @@ VAL_LOSS = 'val_loss'      # единственный критерий, у ко�
 def selectable_metrics(cfg: TrainConfig) -> list[str]:
     """
     Что можно указать в eval.select_metric: метрики основного ретривала (model.retrieval_metric),
-    те же метрики других ретривалов из eval.retrieval_metrics с префиксом ('cosine/Recall@50_new')
-    и val_loss.
+    Recall@K других ретривалов из eval.retrieval_metrics с префиксом ('cosine/Recall@50') и val_loss.
     """
     base = metric_names(cfg.eval.top_k, cfg.eval.item_groups)
-    prefixed = [f'{r}/{name}' for r in dict.fromkeys(cfg.eval.retrieval_metrics) for name in base]
-    return base + prefixed + [VAL_LOSS]
+    return base + retrieval_metric_names(cfg.eval.top_k, cfg.eval.retrieval_metrics) + [VAL_LOSS]
 
 
 def _is_better(value: float, best: float, metric: str) -> bool:
@@ -209,7 +207,32 @@ class CSVLogger:
         self.preamble = preamble
         self._initialized = False
 
+    def _existing_header(self) -> list[str] | None:
+        with open(self.path, encoding='utf-8') as f:
+            for line in f:
+                if not line.startswith('#'):
+                    return next(csv.reader([line]))
+        return None
+
+    def _rotate_if_columns_changed(self, row: dict) -> None:
+        """
+        Продолжение прогона с другим набором метрик (поменялся код оценки): старые строки нельзя дописать под
+        прежний заголовок. Прежний лог переименовывается в <имя>.<n>.csv, новый начинается со своим заголовком.
+        """
+        if not self.path.exists():
+            return
+        header = self._existing_header()
+        if header is None or header == list(row.keys()):
+            return
+        n = 1
+        while (old := self.path.with_suffix(f'.{n}{self.path.suffix}')).exists():
+            n += 1
+        self.path.rename(old)
+        print(f'{self.path.name}: набор столбцов изменился — прежний лог сохранён как {old.name}')
+
     def log(self, row: dict) -> None:
+        if not self._initialized:
+            self._rotate_if_columns_changed(row)
         write_header = not self._initialized and not self.path.exists()
         with open(self.path, 'a', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=row.keys())

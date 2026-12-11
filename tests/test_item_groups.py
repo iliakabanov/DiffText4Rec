@@ -17,26 +17,19 @@ NEW = torch.tensor([False] * 6 + [True] * 4)          # товары 6–9 но�
 
 
 def test_groups_split_answers_by_hand():
-    """Выдача [6, 1, 2]; ответы {1, 6, 7}: старый 1 найден, из новых {6, 7} найден один; новый в выдаче один из трёх."""
+    """Выдача [6, 1, 2]; ответы {1, 6, 7}: найдены 1 и 6 — общий Recall 2/3; старый 1 найден, из новых {6, 7} — один."""
     m = group_metrics(torch.tensor([[6, 1, 2]]), torch.tensor([[1, 6, 7]]), NEW, 3)
-    assert m == {'HR@3_old': 1.0, 'Recall@3_old': 1.0, 'HR@3_new': 1.0, 'Recall@3_new': 0.5,
-                 'NewShare@3': pytest.approx(1 / 3)}
-
-
-def test_new_share_counts_all_users():
-    """Доля новых — по всем пользователям, в том числе без новых ответов, и только по первым K местам."""
-    rankings = torch.tensor([[6, 7, 0], [1, 2, 8]])
-    targets = torch.tensor([[0, -1], [1, -1]])
-    assert group_metrics(rankings, targets, NEW, 2)['NewShare@2'] == 0.5
+    assert m == {'HR@3': 1.0, 'Recall@3': pytest.approx(2 / 3), 'Recall@3_old': 1.0, 'Recall@3_new': 0.5}
 
 
 def test_user_without_group_answers_is_skipped():
-    """У второго пользователя новых ответов нет: в HR_new он не входит, в HR_old входит."""
+    """У второго пользователя новых ответов нет: в Recall_new он не входит, в Recall_old и общий — входит."""
     rankings = torch.tensor([[6, 0], [3, 4]])
     targets = torch.tensor([[6, 5], [1, -1]])
     m = group_metrics(rankings, targets, NEW, 2)
-    assert m['HR@2_new'] == 1.0 and m['Recall@2_new'] == 1.0
-    assert m['HR@2_old'] == 0.0
+    assert m['Recall@2_new'] == 1.0
+    assert m['Recall@2_old'] == 0.0
+    assert m['Recall@2'] == pytest.approx((1 / 2 + 0) / 2) and m['HR@2'] == 0.5
 
 
 def test_compute_metrics_with_groups_has_only_hr_and_recall():
@@ -59,7 +52,19 @@ def test_evaluate_returns_group_metrics():
              'targets': torch.tensor([0, 7, -1])} for _ in range(3)]
     metrics = evaluate(model, DataLoader(rows, batch_size=2), top_k_values=(5,), num_sample_steps=1, w_cfg=0.0,
                        device='cpu', show_progress=False, new_items=NEW)
-    assert set(metrics) == {'HR@5_old', 'Recall@5_old', 'HR@5_new', 'Recall@5_new', 'NewShare@5'}
+    assert set(metrics) == {'HR@5', 'Recall@5', 'Recall@5_old', 'Recall@5_new'}
+
+
+def test_extra_retrievals_report_only_recall():
+    """Дополнительные ретривалы — только Recall@K по всем ответам, с префиксом; основной — полный набор."""
+    torch.manual_seed(0)
+    model = SASRec(n_items=N_ITEMS, padding_idx=N_ITEMS, d_model=8, n_heads=2, n_layers=1, d_ff=8, max_seq_len=4,
+                   loss='ce', retrieval_metric='dot').eval()
+    rows = [{'history': torch.randint(0, N_ITEMS, (4,)), 'mask': torch.ones(4), 'target': torch.tensor(0),
+             'targets': torch.tensor([0, 7, -1])} for _ in range(3)]
+    metrics = evaluate(model, DataLoader(rows, batch_size=2), top_k_values=(5,), num_sample_steps=1, w_cfg=0.0,
+                       device='cpu', show_progress=False, new_items=NEW, retrieval_metrics=('cosine', 'l2'))
+    assert set(metrics) == {'HR@5', 'Recall@5', 'Recall@5_old', 'Recall@5_new', 'cosine/Recall@5', 'l2/Recall@5'}
 
 
 def test_select_metric_must_be_computed(tmp_path):

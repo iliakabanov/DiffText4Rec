@@ -172,7 +172,7 @@ def method_table(ranks: torch.Tensor, ds: dict) -> pd.DataFrame:
         by_group = compute_metrics(r, t, (K,), ds['new'])
         row = {'группа': name, f'HR@{K}': overall[f'HR@{K}'], f'Recall@{K}': overall[f'Recall@{K}'],
                f'Recall@{K}_old': by_group[f'Recall@{K}_old'], f'Recall@{K}_new': by_group[f'Recall@{K}_new'],
-               f'NewShare@{K}': by_group[f'NewShare@{K}']}
+               f'NewShare@{K}': ds['new'][r[:, :K]].float().mean().item()}   # доля новых товаров в выдаче
         if name != 'одномод.':
             row.update(composition(ranks, ds, rows))
         table.append(row)

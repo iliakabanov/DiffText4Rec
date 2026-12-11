@@ -84,8 +84,9 @@ def config(tmp_path):
 def test_selectable_metrics_include_val_loss_and_prefixed(config):
     _, cfg = config('NDCG@5', retrieval_metrics=('cosine',))
     names = selectable_metrics(cfg)
-    assert 'val_loss' in names and 'NDCG@5' in names and 'cosine/NDCG@5' in names
-    assert 'l2/NDCG@5' not in names                        # ретривала нет в eval.retrieval_metrics
+    assert 'val_loss' in names and 'NDCG@5' in names and 'cosine/Recall@5' in names
+    assert 'cosine/NDCG@5' not in names                    # у дополнительных ретривалов — только Recall@K
+    assert 'l2/Recall@5' not in names                      # ретривала нет в eval.retrieval_metrics
 
 
 @pytest.mark.parametrize('select, best', [('val_loss', min), ('NDCG@5', max)])

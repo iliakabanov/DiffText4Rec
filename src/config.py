@@ -62,12 +62,12 @@ class EvalConfig:
     num_sample_steps: int | None = None   # шагов сэмплинга; SASRec не использует
     exclude_seen:     bool = False        # true — товары входа убираются из выдачи и из F_u (нужна колонка targets)
     neighbors_per_sample: int | None = None   # S: мест на сэмпл; для @N считается ceil(N / S) сэмплов; null — один сэмпл
-    item_groups:      bool = False        # true — только HR@K и Recall@K по старым и новым товарам (_old, _new) и NewShare@K
+    item_groups:      bool = False        # true — HR@K, Recall@K по всем ответам и Recall@K по старым и новым (_old, _new)
     select_metric:    str = 'NDCG@20'     # по чему выбирается best.pt: метрика (ретривал — model.retrieval_metric),
-                                          # она же с префиксом ретривала из retrieval_metrics ('cosine/Recall@50_new')
+                                          # Recall@K ретривала из retrieval_metrics с префиксом ('cosine/Recall@50')
                                           # или val_loss (по минимуму); список — train.selectable_metrics
-    retrieval_metrics: tuple[str, ...] = ()   # ещё метрики по этим ретривалам (dot, cosine, l2) с префиксом 'dot/' и т. п.;
-                                              # по тем же сэмплам, что и основные; () — только model.retrieval_metric
+    retrieval_metrics: tuple[str, ...] = ()   # ещё ретривалы (dot, cosine, l2): по каждому только Recall@K с префиксом
+                                              # 'dot/' и т. п.; по тем же сэмплам; () — только model.retrieval_metric
 
 
 @dataclass

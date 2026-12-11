@@ -7,9 +7,9 @@ Full-rank evaluation для sequential recommendation.
 Если в сплите есть колонка targets (протокол scripts/split_protocol.py), правильных ответов у
 пользователя несколько, и метрики считаются по этому множеству F_u; добавляется Recall@K.
 
-При eval.item_groups вместо них считаются только HR@K и Recall@K, отдельно по старым ответам (товар
-был в train) и по новым (не было), и доля новых товаров в выдаче NewShare@K — для временного сплита
-scripts/split_temporal.py (см. group_metrics).
+При eval.item_groups вместо них считаются HR@K и Recall@K по всем ответам и Recall@K отдельно по старым
+ответам (товар был в train) и по новым (не было) — для временного сплита scripts/split_temporal.py
+(см. group_metrics). Дополнительные ретривалы (eval.retrieval_metrics) — только Recall@K по всем ответам.
 
 Генеративная модель по умолчанию строит выдачу по одному сэмплу. При eval.neighbors_per_sample = S
 выдача @N собирается из ceil(N / S) сэмплов, у каждого S мест (см. merge_slots): при S = 5 для @20
@@ -40,6 +40,7 @@ os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 
 import argparse
 import math
+from collections.abc import Iterable
 from pathlib import Path
 
 import torch
@@ -138,12 +139,11 @@ ITEM_GROUPS = ('old', 'new')
 def group_metrics(rankings: torch.LongTensor, targets: torch.LongTensor, new_items: torch.BoolTensor,
                   k: int) -> dict[str, float]:
     """
-    HR@K и Recall@K отдельно по старым ответам (товар был в train) и по новым (не было), плюс NewShare@K —
-    доля новых товаров в top-K по всем пользователям.
+    HR@K и Recall@K по всем ответам, плюс Recall@K отдельно по старым ответам (товар был в train) и по новым
+    (не было).
 
-    Выдача одна и та же, меняются только ответы: у группы остаются ответы этой группы. Пользователь без
-    ответов группы в её среднее не входит, так что HR@K_new — доля попаданий среди тех, у кого новый ответ есть.
-    _new-метрики читаются вместе с NewShare@K: выдача из одних новых товаров тоже поднимает HR@K_new.
+    Выдача одна и та же, для групп меняются только ответы: у группы остаются ответы этой группы. Пользователь без
+    ответов группы в её среднее не входит, так что Recall@K_new — среднее среди тех, у кого новый ответ есть.
 
     Args:
         targets:   (B, T), свободные места -1.
@@ -151,12 +151,10 @@ def group_metrics(rankings: torch.LongTensor, targets: torch.LongTensor, new_ite
     """
     real = targets >= 0
     is_new = new_items[targets.clamp(min=0)] & real
-    metrics: dict[str, float] = {}
+    total = set_metrics(rankings, targets, k)
+    metrics: dict[str, float] = {f'HR@{k}': total[f'HR@{k}'], f'Recall@{k}': total[f'Recall@{k}']}
     for group, in_group in zip(ITEM_GROUPS, (real & ~is_new, is_new)):
-        m = set_metrics(rankings, targets.masked_fill(~in_group, -1), k)
-        metrics[f'HR@{k}_{group}'] = m[f'HR@{k}']
-        metrics[f'Recall@{k}_{group}'] = m[f'Recall@{k}']
-    metrics[f'NewShare@{k}'] = new_items[rankings[:, :k]].float().mean().item()
+        metrics[f'Recall@{k}_{group}'] = set_metrics(rankings, targets.masked_fill(~in_group, -1), k)[f'Recall@{k}']
     return metrics
 
 
@@ -164,15 +162,20 @@ def metric_names(top_k_values: tuple[int, ...], item_groups: bool) -> list[str]:
     """Имена метрик, которые вернёт evaluate(): по ним проверяется eval.select_metric до обучения."""
     if item_groups:
         return [name for k in top_k_values
-                for name in [f'{m}@{k}_{g}' for g in ITEM_GROUPS for m in ('HR', 'Recall')] + [f'NewShare@{k}']]
+                for name in [f'HR@{k}', f'Recall@{k}'] + [f'Recall@{k}_{g}' for g in ITEM_GROUPS]]
     return [f'{m}@{k}' for k in top_k_values for m in ('HR', 'Recall', 'NDCG')]
+
+
+def retrieval_metric_names(top_k_values: tuple[int, ...], retrievals: Iterable[str]) -> list[str]:
+    """Метрики дополнительных ретривалов (eval.retrieval_metrics): только Recall@K по всем ответам, с префиксом."""
+    return [f'{r}/Recall@{k}' for r in dict.fromkeys(retrievals) for k in top_k_values]
 
 
 def compute_metrics(rankings: torch.LongTensor, targets: torch.LongTensor,
                     top_k_values: tuple[int, ...], new_items: torch.BoolTensor | None = None) -> dict[str, float]:
     """
     targets (N,) — один ответ на пользователя, (N, T) — множество F_u (см. set_metrics).
-    new_items — вместо общих метрик только HR и Recall по старым и новым товарам (см. group_metrics).
+    new_items — вместо NDCG: HR и Recall по всем ответам и Recall по старым и новым товарам (см. group_metrics).
     """
     metrics: dict[str, float] = {}
     for k in top_k_values:
@@ -318,15 +321,17 @@ def evaluate(
         show_progress:    показывать tqdm прогресс-бар.
         exclude_seen:     убрать товары входа из выдачи и из F_u.
         neighbors_per_sample: S — выдача @K из ceil(K / S) сэмплов (см. merge_slots); None — один сэмпл.
-        new_items:        (n_items,) bool на CPU — метрики по старым и новым товарам (см. group_metrics).
-        retrieval_metrics: ещё ретривалы ('dot', 'cosine', 'l2'): их метрики — с префиксом '<ретривал>/'.
+        new_items:        (n_items,) bool на CPU — HR@K и Recall@K по всем ответам и Recall@K по старым и новым
+                          товарам (см. group_metrics).
+        retrieval_metrics: ещё ретривалы ('dot', 'cosine', 'l2'): по каждому только Recall@K по всем ответам,
+                          с префиксом '<ретривал>/'.
                           Все ретривалы считаются по одним и тем же запросам (сэмплам или h SASRec);
                           метрики без префикса — по model.retrieval_metric, как и без этого аргумента.
 
     Returns:
         dict: {'HR@10': ..., 'NDCG@10': ..., 'HR@20': ..., 'NDCG@20': ...}; при targets ещё Recall@K;
-        при new_items — {'HR@K_old', 'Recall@K_old', 'HR@K_new', 'Recall@K_new', 'NewShare@K'};
-        при retrieval_metrics — ещё те же ключи с префиксами, например 'l2/Recall@50_new'
+        при new_items — {'HR@K', 'Recall@K', 'Recall@K_old', 'Recall@K_new'};
+        при retrieval_metrics — ещё '<ретривал>/Recall@K', например 'l2/Recall@50'
     """
     _check_slots(model, neighbors_per_sample)
     extra = tuple(dict.fromkeys(retrieval_metrics))
@@ -383,8 +388,9 @@ def evaluate(
         metrics.update(compute_metrics(torch.cat(all_rankings[k], dim=0), targets_all, (k,), new_items))
     for m in extra:
         for k in top_k_values:
-            metrics.update({f'{m}/{name}': value for name, value in
-                            compute_metrics(torch.cat(extra_rankings[m][k]), targets_all, (k,), new_items).items()})
+            ranked = torch.cat(extra_rankings[m][k])
+            t = targets_all if targets_all.dim() == 2 else targets_all[:, None]
+            metrics[f'{m}/Recall@{k}'] = set_metrics(ranked, t, k)[f'Recall@{k}']
     return metrics
 
 
