@@ -97,9 +97,11 @@ def test_lists_are_unique_and_full(slots, k):
 # --------------------------------------------------------------------------- #
 
 def _count_samples(model, monkeypatch) -> list[int]:
+    """Сэмплов на пользователя в каждом вызове сэмплера: у COSMOS это число запросов в условии (rows: (B, n))."""
     calls = []
     original = model.sample
-    monkeypatch.setattr(model, 'sample', lambda *args, **kw: calls.append(1) or original(*args, **kw))
+    monkeypatch.setattr(model, 'sample',
+                        lambda ctx, *args, **kw: calls.append(ctx.rows.shape[1]) or original(ctx, *args, **kw))
     return calls
 
 
@@ -108,7 +110,7 @@ def test_evaluate_draws_max_k_over_s_samples(monkeypatch):
     calls = _count_samples(model, monkeypatch)
     metrics = evaluate(model, _loader(4), top_k_values=(20, 50), num_sample_steps=2, w_cfg=0.0, device='cpu',
                        show_progress=False, exclude_seen=True, neighbors_per_sample=5)
-    assert len(calls) == 10                                    # один батч: 10 сэмплов на всех K
+    assert calls == [10]                                       # один батч, один проход сэмплера: 10 сэмплов на всех K
     assert set(metrics) == {f'{m}@{k}' for m in ('HR', 'Recall', 'NDCG') for k in (20, 50)}
 
 
@@ -117,7 +119,7 @@ def test_evaluate_without_slots_draws_one_sample(monkeypatch):
     calls = _count_samples(model, monkeypatch)
     evaluate(model, _loader(4), top_k_values=(20, 50), num_sample_steps=2, w_cfg=0.0, device='cpu',
              show_progress=False, exclude_seen=True)
-    assert len(calls) == 1
+    assert calls == [1]
 
 
 def test_evaluate_retrievals_with_slots():

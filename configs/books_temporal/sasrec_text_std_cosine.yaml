@@ -1,0 +1,53 @@
+seed: 42
+model_type: sasrec_text    # SASRec на замороженной таблице Qwen; сетка: геометрия {std, z} × лосс {ce·cosine, ce·dot, mse}
+
+data:
+  data_dir: ./data/processed/books_temporal   # scripts/preprocess_books.py + split_temporal.py --cutoff 2021-01-01: train до, val после; F_u — первые 5 после
+  padding_idx: 55926       # = item_num из data_statis.df
+  n_items: 55926
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 49          # окно истории; = seq_size из data_statis.df, длиннее историй в данных нет
+
+model:
+  items:                   # sasrec_text_std_<лосс> и sasrec_text_z_<лосс> отличаются только preprocess.center
+    source: text
+    emb_path: ./data/processed/books/qwen3-embedding-0.6b_text.pickle   # Qwen по title + описанию DeepSeek
+    preprocess:            # без PCA: d_model = 1024, размерность Qwen
+      center: false
+      pca: null
+      scale_std: global    # один std: средняя дисперсия координаты = 1; от center не зависит
+
+  n_heads: 2
+  n_layers: 1
+  d_ff: 512
+  dropout: 0.2
+  loss: ce                 # full softmax по товарам train (train_items_only); выдача — по всему каталогу
+  neg_ratio: 64            # только infonce
+  temperature: 0.05        # логиты cos / τ в пределах ±20
+  loss_metric: cosine
+  retrieval_metric: cosine # как в лоссе
+  train_prefixes: true     # лосс на каждой позиции истории за один forward
+  target_window: 1         # W: режим next-item
+  train_items_only: true   # новые товары не отталкиваются как негативы: иначе h учится уходить от их областей
+
+optimizer:
+  name: adam               # adam — weight_decay как L2 в градиенте; adamw — развязанный decay
+  lr: 1e-4
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 100          # ≈ 299 шагов на эпоху (76 тыс. пользователей train)
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 5
+  top_k: [50]
+  item_groups: true        # только HR и Recall, отдельно по старым (были в train) и новым товарам; NewShare@50 — доля новых в выдаче
+  select_metric: Recall@50_new   # best.pt — по новым товарам и ретривалу model.retrieval_metric
+  retrieval_metrics: [dot, cosine, l2]   # те же метрики по каждому ретривалу (dot/…, cosine/…, l2/…) — одинаково во всей сетке
+  exclude_seen: false      # товары входа убираются из выдачи и из F_u
+
+output:
+  dir: ./checkpoints/books_temporal
+  run_name: sasrec_text_std_cosine

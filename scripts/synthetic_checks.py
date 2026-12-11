@@ -35,7 +35,14 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 from data import new_item_mask, load_item_embeddings   # noqa: E402
 from evaluate import compute_metrics                    # noqa: E402
-from make_synthetic import mode_weights                 # noqa: E402
+from make_synthetic import log_mode_weights             # noqa: E402
+
+
+def mode_probs(ds: dict, idx: np.ndarray, point: np.ndarray) -> np.ndarray:
+    """P(товар | мода) по товарам idx одного кластера — как в генераторе."""
+    lw = log_mode_weights(ds['params'], ds['items'], ds['emb'], idx, point)
+    w = np.exp(lw - lw.max())
+    return w / w.sum()
 
 K = 50
 
@@ -65,8 +72,7 @@ def oracle_mode_scores(ds: dict, user: pd.Series, history: list[int]) -> list[np
     for c, p in zip(user['clusters'], user['points']):
         idx = np.flatnonzero((item_cluster == c) & allowed)
         s = np.zeros(len(item_cluster))
-        w = mode_weights(ds['emb'][idx], p, ds['params']['kappa'])
-        s[idx] = w
+        s[idx] = mode_probs(ds, idx, p)
         out.append(s)
     return out
 
@@ -129,8 +135,7 @@ def structure(ds: dict) -> pd.DataFrame:
             user = users.loc[i]
             for c, p in zip(user['clusters'], user['points']):
                 members = np.flatnonzero(item_cluster == c)
-                w = mode_weights(ds['emb'][members], p, ds['params']['kappa'])
-                before.append(n_eff(w))
+                before.append(n_eff(mode_probs(ds, members, p)))
             after += [n_eff(s) for s in oracle_mode_scores(ds, user, val['seq'][i])]
         targets = np.stack(val.loc[idx, 'targets'].to_numpy())
         both = np.nan

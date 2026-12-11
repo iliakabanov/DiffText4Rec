@@ -31,6 +31,8 @@
     python scripts/make_synthetic.py --distractor random
     python scripts/make_synthetic.py --distractor random --kappa inf    # контроль: моды равномерны
     python scripts/make_synthetic.py --distractor between --old-only-answers   # тот же train, в ответах только старые
+    python scripts/make_synthetic.py --distractor between --sigma-u 0   # личная точка у всех в центре моды: q моды общий
+    python scripts/make_synthetic.py --distractor between --item-weight-sigma 1.5   # веса товаров общие, не по геометрии
 """
 from __future__ import annotations
 
@@ -72,6 +74,7 @@ class SyntheticConfig:
     history_len:       int = 20
     n_answers:         int = 5
     old_only_answers:  bool = False     # ответы только из старых товаров; случайный поток тот же — train не меняется
+    item_weight_sigma: float | None = None   # фиксированные веса товаров, общие для всех: log w_i = σ·z_i; κ и точки не нужны
     seed:              int = 0
 
     @property
@@ -90,6 +93,19 @@ def mode_weights(item_emb: np.ndarray, point: np.ndarray, kappa: float) -> np.nd
     logits = item_emb @ point / kappa
     w = np.exp(logits - logits.max())
     return w / w.sum()
+
+
+def log_mode_weights(params: dict, items: pd.DataFrame, emb: np.ndarray, idx: np.ndarray,
+                     point: np.ndarray) -> np.ndarray:
+    """
+    log P(товар | мода) с точностью до константы для товаров idx одного кластера — как в генераторе: фиксированные
+    веса товаров (item_weight_sigma), равномерно (κ = ∞) или пик фон Мизеса — Фишера у личной точки.
+    """
+    if params.get('item_weight_sigma') is not None:
+        return items['log_weight'].to_numpy()[idx]
+    if np.isinf(params['kappa']):
+        return np.zeros(len(idx))
+    return emb[idx] @ (point / np.linalg.norm(point)) / params['kappa']
 
 
 # --------------------------------------------------------------------------- #
@@ -149,7 +165,7 @@ def _draw(weights: np.ndarray, allowed: np.ndarray, rng: np.random.Generator) ->
 
 
 def make_users(cfg: SyntheticConfig, clusters: pd.DataFrame, centers: np.ndarray, emb: np.ndarray,
-               item_cluster: np.ndarray, is_new: np.ndarray,
+               item_cluster: np.ndarray, is_new: np.ndarray, log_weight: np.ndarray,
                rng: np.random.Generator) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """train, val и users_meta. Типы сбалансированы: тройки и кластеры одномодальных — по кругу."""
     members = {c: np.flatnonzero(item_cluster == c) for c in clusters['cluster']}
@@ -166,7 +182,11 @@ def make_users(cfg: SyntheticConfig, clusters: pd.DataFrame, centers: np.ndarray
             modes, weights, kind = [(i - n_bi) % cfg.n_clusters], [1.0], 'unimodal'
         points = normalize(np.stack([centers[c] for c in modes])
                            + cfg.sigma_u * rng.standard_normal((len(modes), cfg.d)) / np.sqrt(cfg.d))
-        item_w = [mode_weights(emb[members[c]], p, cfg.kappa) for c, p in zip(modes, points)]
+        if cfg.item_weight_sigma is not None:                       # общие веса товаров, точки не участвуют
+            item_w = [np.exp(log_weight[members[c]] - log_weight[members[c]].max()) for c in modes]
+            item_w = [w / w.sum() for w in item_w]
+        else:
+            item_w = [mode_weights(emb[members[c]], p, cfg.kappa) for c, p in zip(modes, points)]
         old = [~is_new[members[c]] for c in modes]
         free = [np.ones(len(members[c]), dtype=bool) for c in modes]
 
@@ -197,10 +217,14 @@ def generate(cfg: SyntheticConfig, distractor: str) -> dict[str, object]:
     rng = np.random.default_rng(cfg.seed)
     centers, clusters = make_clusters(cfg, distractor, rng)
     emb, item_cluster, is_new = make_items(cfg, centers, rng)
-    train, val, users = make_users(cfg, clusters, centers, emb, item_cluster, is_new, rng)
+    # отдельный генератор: каталог и поток случайных чисел пользователей те же, что без весов
+    log_weight = (cfg.item_weight_sigma * np.random.default_rng(cfg.seed + 1).standard_normal(len(emb))
+                  if cfg.item_weight_sigma is not None else np.zeros(len(emb)))
+    train, val, users = make_users(cfg, clusters, centers, emb, item_cluster, is_new, log_weight, rng)
     items = clusters.iloc[item_cluster][['cluster', 'role', 'triple', 'delta']].reset_index(drop=True)
     items.insert(0, 'item', np.arange(len(items)))
     items['is_new'] = is_new
+    items['log_weight'] = log_weight
     return {'train': train, 'val': val, 'items': items, 'users': users, 'emb': emb, 'centers': centers}
 
 
@@ -224,6 +248,11 @@ def main() -> None:
     parser.add_argument('--distractor', choices=DISTRACTORS, required=True)
     parser.add_argument('--kappa', type=float, default=SyntheticConfig.kappa,
                         help='острота пика моды; inf — товар моды выбирается равномерно (контроль)')
+    parser.add_argument('--sigma-u', type=float, default=SyntheticConfig.sigma_u,
+                        help='разброс личной точки вокруг центра моды; 0 — у всех точка в центре (суффикс _center)')
+    parser.add_argument('--item-weight-sigma', type=float,
+                        help='фиксированные логнормальные веса товаров, общие для всех (суффикс _itemw<σ>); '
+                             'N_eff кластера ≈ 200·exp(−σ²)')
     parser.add_argument('--old-only-answers', action='store_true',
                         help='ответы val только из старых товаров (train тот же); суффикс папки _oldtest')
     parser.add_argument('--out', type=Path,
@@ -231,8 +260,13 @@ def main() -> None:
     parser.add_argument('--seed', type=int, default=SyntheticConfig.seed)
     args = parser.parse_args()
 
-    cfg = SyntheticConfig(seed=args.seed, kappa=args.kappa, old_only_answers=args.old_only_answers)
-    suffix = ('_uniform' if np.isinf(cfg.kappa) else '') + ('_oldtest' if cfg.old_only_answers else '')
+    cfg = SyntheticConfig(seed=args.seed, kappa=args.kappa, sigma_u=args.sigma_u, old_only_answers=args.old_only_answers,
+                          item_weight_sigma=args.item_weight_sigma)
+    if cfg.item_weight_sigma is not None:
+        suffix = f'_itemw{cfg.item_weight_sigma:g}'
+    else:
+        suffix = ('_uniform' if np.isinf(cfg.kappa) else '') + ('_center' if cfg.sigma_u == 0 else '')
+    suffix += '_oldtest' if cfg.old_only_answers else ''
     out_dir = args.out or ROOT / f'data/processed/synthetic_{args.distractor}{suffix}'
     out = generate(cfg, args.distractor)
     save(out, cfg, args.distractor, out_dir)

@@ -43,8 +43,9 @@ class HistoryContext(NamedTuple):
     """
     seq:       torch.Tensor   # (B, L, d)     выход HistoryEncoder.encode()
     rows:      torch.Tensor   # (B, Q) bool   какие запросы реальные
-    attn_mask: torch.Tensor   # (B, 1, Q, L)  float, -inf — запрещено
+    attn_mask: torch.Tensor   # (B, 1, Q, L)  float, -inf — запрещено; Q = 1 расходится broadcast'ом по запросам
     distance:  torch.Tensor   # (Q, L)        p − j: сколько шагов от ключа j до запроса на позиции p
+    kv:        tuple | None = None   # на блок денойзера (k, v, сдвиг логитов) — кэш на сэмплинге, см. CosmosDenoiser.cached
 
 
 def _float_mask(blocked: torch.Tensor) -> torch.Tensor:
@@ -74,6 +75,20 @@ def last_context(seq: torch.Tensor, mask: torch.FloatTensor) -> HistoryContext:
     rows = torch.ones(B, 1, dtype=torch.bool, device=device)
     distance = (L - 1 - torch.arange(L, device=device))[None]
     return HistoryContext(seq, rows, _float_mask((mask == 0)[:, None, :]), distance)
+
+
+def sample_context(ctx: HistoryContext, n_samples: int) -> HistoryContext:
+    """
+    Условие last_context на n_samples запросов на пользователя: сэмплы одного пользователя — запросы к одной
+    и той же истории. Строки цели идут по пользователям: строки b·n … b·n + n − 1 — сэмплы пользователя b.
+    Токены истории не копируются: маска (B, 1, 1, L) и сдвиги расходятся broadcast'ом по запросам.
+    """
+    if ctx.rows.shape[1] != 1:
+        raise ValueError(f'sample_context ждёт условие last_context (один запрос), получено Q={ctx.rows.shape[1]}')
+    if n_samples < 1:
+        raise ValueError(f'n_samples должен быть ≥ 1, получено {n_samples}')
+    rows = torch.ones(ctx.rows.shape[0], n_samples, dtype=torch.bool, device=ctx.rows.device)
+    return ctx._replace(rows=rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -118,15 +133,21 @@ class HistoryAttention(nn.Module):
         """(B, T, d) → (B, n_heads, T, d / n_heads)"""
         return t.view(t.shape[0], t.shape[1], self.n_heads, -1).transpose(1, 2)
 
-    def forward(self, x: torch.Tensor, ctx: HistoryContext) -> torch.Tensor:
-        """x (N, d) → (N, d)."""
+    def project(self, ctx: HistoryContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Всё, что зависит только от истории: ключи и значения (B, h, L, d/h), сдвиг логитов (B, h, Q или 1, L)."""
+        k = self._split_heads(self.key(ctx.seq))
+        v = self._split_heads(self.value(ctx.seq))
+        return k, v, ctx.attn_mask + self.rel_bias[:, ctx.distance]
+
+    def forward(self, x: torch.Tensor, ctx: HistoryContext,
+                cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+        """x (N, d) → (N, d). cache — project(ctx), посчитанный заранее; None — считается здесь."""
         B, Q = ctx.rows.shape
+        k, v, bias = cache if cache is not None else self.project(ctx)
         grid = x.new_zeros(B, Q, x.shape[-1])
         grid[ctx.rows] = x
         q = self._split_heads(self.query(grid))
-        k = self._split_heads(self.key(ctx.seq))
-        v = self._split_heads(self.value(ctx.seq))
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx.attn_mask + self.rel_bias[:, ctx.distance],
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias,
                                            dropout_p=self.dropout if self.training else 0.0)
         return self.out(y.transpose(1, 2).reshape(B, Q, x.shape[-1])[ctx.rows])
 
@@ -153,9 +174,10 @@ class DenoiserBlock(nn.Module):
         self.norm2 = RMSNorm(d)
         self.mlp   = SwiGLU(d, mlp_mult)
 
-    def forward(self, x: torch.Tensor, ctx: HistoryContext, emb_t: torch.Tensor) -> torch.Tensor:
-        x = x + self.time(emb_t)
-        x = x + self.attn(self.norm1(x), ctx)
+    def forward(self, x: torch.Tensor, ctx: HistoryContext, emb_t: torch.Tensor,
+                cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+        x = x + self.time(emb_t)                    # emb_t (N, d) или (1, d) — один шаг на все строки
+        x = x + self.attn(self.norm1(x), ctx, cache)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -188,10 +210,19 @@ class CosmosDenoiser(nn.Module):
         """τ (N,) ∈ [0, 1] → (N, d): sinusoidal от целого шага round(τ · TIME_STEPS) + MLP."""
         return self.time_mlp(sinusoidal_embedding(torch.round(tau * TIME_STEPS), self.d))
 
+    def cached(self, ctx: HistoryContext) -> HistoryContext:
+        """
+        Условие с посчитанными заранее ключами, значениями и сдвигами логитов каждого блока. Они зависят только
+        от истории, поэтому на сэмплинге их не нужно пересчитывать на каждом шаге и для каждого сэмпла.
+        """
+        return ctx._replace(kv=tuple(block.attn.project(ctx) for block in self.blocks))
+
     def forward(self, x: torch.Tensor, ctx: HistoryContext, tau: torch.Tensor) -> torch.Tensor:
+        if ctx.kv is not None and bool((tau == tau[0]).all()):
+            tau = tau[:1]       # сэмплинг: шаг общий у всех строк — эмбеддинг времени один, расходится broadcast'ом
         emb_t = self.time_embedding(tau)
-        for block in self.blocks:
-            x = block(x, ctx, emb_t)
+        for i, block in enumerate(self.blocks):
+            x = block(x, ctx, emb_t, None if ctx.kv is None else ctx.kv[i])
         if self.out_radius is not None:
             x = F.normalize(x, dim=-1) * self.out_radius
         return x
@@ -239,6 +270,17 @@ class DreamRecCosmos(GenerativeRecommender):
     def encode_history(self, history: torch.LongTensor, mask: torch.FloatTensor) -> HistoryContext:
         """(B, L) индексы товаров, (B, L) маска → условие с одним запросом на пользователя."""
         return last_context(self.encoder.encode(self.items(history), mask), mask)
+
+    @torch.no_grad()
+    def sample_many(self, history: torch.LongTensor, mask: torch.FloatTensor, n_samples: int,
+                    num_steps: int | None = None, w_cfg: float | None = None) -> torch.Tensor:
+        """
+        Как GenerativeRecommender.sample_many, но сэмплы пользователя — запросы к одной истории (sample_context),
+        а ключи и значения истории считаются один раз на всю цепочку (CosmosDenoiser.cached). (n_samples, B, d).
+        """
+        ctx = self.denoiser.cached(sample_context(self.encode_history(history, mask), n_samples))
+        x = self.sample(ctx, num_steps, w_cfg)                          # (B · n_samples, d), по пользователям
+        return x.view(history.shape[0], n_samples, -1).transpose(0, 1)
 
     def compute_loss(self, history: torch.LongTensor, target: torch.LongTensor,
                      mask: torch.FloatTensor) -> torch.Tensor:

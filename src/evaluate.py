@@ -268,9 +268,8 @@ def slot_rankings(samples: torch.Tensor, items: torch.Tensor, metric: str, slots
 
 def draw_samples(model, history: torch.LongTensor, mask: torch.FloatTensor, n_samples: int,
                  num_steps: int, w_cfg: float) -> torch.Tensor:
-    """n_samples независимых oracle-эмбеддингов на пользователя: (n_samples, B, d)."""
-    cond = model.encode_history(history, mask)
-    return torch.stack([model.sample(cond, num_steps=num_steps, w_cfg=w_cfg) for _ in range(n_samples)])
+    """n_samples независимых oracle-эмбеддингов на пользователя одним батчем (model.sample_many): (n_samples, B, d)."""
+    return model.sample_many(history, mask, n_samples, num_steps, w_cfg)
 
 
 def _check_slots(model, slots: int | None) -> None:

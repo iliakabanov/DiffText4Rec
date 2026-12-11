@@ -189,6 +189,17 @@ class GenerativeRecommender(nn.Module):
         return self.process.sample(self.denoiser, h, num_steps, w)
 
     @torch.no_grad()
+    def sample_many(self, history: torch.LongTensor, mask: torch.FloatTensor, n_samples: int,
+                    num_steps: int | None = None, w_cfg: float | None = None) -> torch.Tensor:
+        """
+        n_samples независимых oracle-эмбеддингов на пользователя одним проходом сэмплера: (n_samples, B, d).
+        История кодируется один раз, сэмплы всех пользователей идут через денойзер одним батчем.
+        """
+        h = self.encode_history(history, mask)
+        x = self.sample(h.repeat(n_samples, 1), num_steps, w_cfg)    # строки s·B … s·B + B − 1 — сэмпл s
+        return x.view(n_samples, h.shape[0], -1)
+
+    @torch.no_grad()
     def recommend(self, history: torch.LongTensor, mask: torch.FloatTensor, top_k: int = 20,
                   num_steps: int | None = None, w_cfg: float | None = None) -> torch.LongTensor:
         """История → oracle → top_k индексов товаров (B, top_k)."""

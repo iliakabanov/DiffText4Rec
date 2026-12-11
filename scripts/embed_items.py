@@ -93,12 +93,15 @@ def encode(model: SentenceTransformer, texts: list[str]) -> np.ndarray:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description='Эмбеддинги текстов товаров из items.parquet.')
-    parser.add_argument('--column', default=TEXT_COLUMN, choices=['text', 'text_raw'])
+    parser.add_argument('--column', default=TEXT_COLUMN, help='колонка с текстом (text, text_raw, ...)')
     parser.add_argument('--limit', type=int, default=None, help='только первые N товаров (проверка)')
+    parser.add_argument('--items', type=Path, default=ITEMS_PATH, help='parquet с parent_asin и колонкой текста')
+    parser.add_argument('--out-dir', type=Path, default=OUT_DIR)
     args = parser.parse_args()
+    items_path, out_dir = args.items.resolve(), args.out_dir.resolve()
 
     name = out_name(args.column) + (f'_first{args.limit}' if args.limit else '')
-    chunk_dir = OUT_DIR / f'{name}_chunks'
+    chunk_dir = out_dir / f'{name}_chunks'
     chunk_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s  %(message)s', datefmt='%H:%M:%S',
@@ -106,11 +109,11 @@ def main() -> None:
                   logging.FileHandler(chunk_dir / 'embed.log', mode='a', encoding='utf-8')],
     )
 
-    items = pd.read_parquet(ITEMS_PATH, columns=['parent_asin', args.column])
+    items = pd.read_parquet(items_path, columns=['parent_asin', args.column])
     if args.limit:
         items = items.iloc[:args.limit]
     texts = items[args.column].tolist()
-    log.info(f'{ITEMS_PATH.relative_to(ROOT)}: {len(items):,} товаров, колонка {args.column}; '
+    log.info(f'{items_path.relative_to(ROOT)}: {len(items):,} товаров, колонка {args.column}; '
              f'пустых текстов {sum(t == "" for t in texts):,}')
 
     info = run_info(items, args.column)
@@ -140,7 +143,7 @@ def main() -> None:
 
     emb = np.concatenate([np.load(chunk_dir / f'chunk_{k:05d}.npy') for k in range(len(starts))])
     assert emb.shape[0] == len(items), (emb.shape, len(items))
-    out = OUT_DIR / f'{name}.pickle'
+    out = out_dir / f'{name}.pickle'
     with open(out, 'wb') as f:
         pickle.dump(emb, f)
     norms = np.linalg.norm(emb, axis=1)
