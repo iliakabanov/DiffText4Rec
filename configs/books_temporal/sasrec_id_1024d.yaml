@@ -1,0 +1,47 @@
+seed: 42
+model_type: sasrec    # SASRec с обучаемыми ID-эмбеддингами товаров (без текста); бейзлайн к sasrec_text_*
+
+data:
+  data_dir: ./data/processed/books_temporal   # scripts/preprocess_books.py + split_temporal.py --cutoff 2021-01-01: train до, val после; F_u — первые 5 после
+  padding_idx: 55926       # = item_num из data_statis.df
+  n_items: 55926
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 49          # окно истории; = seq_size из data_statis.df
+
+model:
+  d_model: 1024            # как размерность Qwen у sasrec_text_*: сравнение при равной ширине
+  n_heads: 2
+  n_layers: 1
+  d_ff: 512
+  dropout: 0.2
+  tie_weights: true        # таблица товаров — и вход, и выход (логиты h·e)
+  loss: ce                 # full softmax по товарам train (train_items_only)
+  neg_ratio: 64            # только infonce
+  temperature: 1
+  loss_metric: dot
+  retrieval_metric: dot
+  train_prefixes: true     # лосс на каждой позиции истории за один forward
+  target_window: 1         # W: режим next-item
+  train_items_only: true   # новые товары не выдавливаются как негативы: их строки всё равно не обучаются
+
+optimizer:
+  name: adam
+  lr: 1e-4
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 50           # ≈ 299 шагов на эпоху (76 тыс. пользователей train)
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 5
+  top_k: [50]
+  item_groups: true        # HR@50, Recall@50 по всем ответам и Recall@50 по старым и новым товарам
+  select_metric: Recall@50_old   # новые книги ID-модель не находит: их строки таблицы не обучены
+  retrieval_metrics: [cosine, l2]   # только Recall@50 по каждому (основной ретривал dot — полный набор)
+  exclude_seen: false      # товары входа убираются из выдачи и из F_u
+
+output:
+  dir: ./checkpoints/books_temporal
+  run_name: sasrec_id_1024d
