@@ -1,0 +1,12 @@
+# conda env create -f environment.yml
+# затем torch под CUDA машины, например:
+#   conda activate difftext4rec
+#   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+name: rec
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r requirements.txt
