@@ -3,7 +3,7 @@ Books: можно ли выдать объединение двух класте
 размерности пространства d и размера кластеров (k).
 
 Кластеры — сферический k-means в полном пространстве (k = 50 / 200 / 500 / 2000; кэш checkpoints/books_kmeans_c{k}.npy);
-исключены кластеры < 10 книг и мусорные (> 50 % книг с жанром unknown — без описания). Выдача — в S_d: Qwen →
+исключены кластеры < 10 книг и мусорные (> 50 % книг без описания — в тексте нет строки about). Выдача — в S_d: Qwen →
 нормировка → центрирование → первые d главных компонент → нормировка; косинус. Состав кластеров одинаков при всех d.
 
 Пары (A, B): --n-uniform равномерно по кластерам каталога и --n-near соседних (B — один из 5 ближайших к A по
@@ -29,7 +29,6 @@ Books: можно ли выдать объединение двух класте
 from __future__ import annotations
 
 import argparse
-import json
 import pickle
 import time
 from pathlib import Path
@@ -184,13 +183,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     val = pd.read_pickle(ROOT / 'data/processed/books_temporal/val_data.df')
-    items = pd.read_parquet(ROOT / 'data/processed/books/items.parquet', columns=['parent_asin'])
-    genre = {}
-    with open(ROOT / 'data/processed/books_llm/books.jsonl', encoding='utf-8') as f:
-        for line in f:
-            r = json.loads(line)
-            genre[r['parent_asin']] = r.get('genre') or 'unknown'
-    unknown = (items['parent_asin'].map(genre).fillna('unknown') == 'unknown').to_numpy()
+    # книга без описания: в тексте нет строки about (DeepSeek не нашёл информации; совпадает с жанром unknown
+    # с точностью до 7 книг из 55 926) — так не нужна разметка books_llm, которой нет в git
+    items = pd.read_parquet(ROOT / 'data/processed/books/items.parquet', columns=['text'])
+    unknown = (~items['text'].str.contains('\nabout: ', regex=False)).to_numpy()
 
     E = torch.tensor(np.asarray(pickle.load(open(ROOT / 'data/processed/books/qwen3-embedding-0.6b_text.pickle', 'rb'))),
                      dtype=torch.float32, device=dev)
