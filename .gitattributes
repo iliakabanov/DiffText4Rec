@@ -1,0 +1,1 @@
+data/processed/books/qwen3-embedding-0.6b_text.pickle filter=lfs diff=lfs merge=lfs -text
