@@ -8,7 +8,7 @@
 Пользователи — те же, что в scripts/val_ce_vs_sample_knn.py: np.random.default_rng(--seed).choice(U, --users),
 порядок строк val_data.df (или все пользователи val с --all-users).
 
-Выход (--out, по умолчанию <output.dir>/<run_name>/diffusion_p_M<M>.npz) — разреженно по пользователям:
+Выход (--out, по умолчанию <output.dir>/<run_name>/diffusion_p_<чекпойнт>_M<M>.npz) — разреженно по пользователям:
   users                — номера строк val;
   <округление>_ptr     — (n_users + 1,) границы пользователя в массивах ниже;
   <округление>_item    — товары с ненулевым счётчиком;
@@ -83,7 +83,7 @@ def main() -> None:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     spec, cfg = load_model_config(config)
     run_dir = Path(cfg.output.dir) / cfg.output.run_name
-    out = args.out or run_dir / f'diffusion_p_M{args.M}.npz'
+    out = args.out or run_dir / f'diffusion_p_{Path(args.checkpoint).stem}_M{args.M}.npz'
     out.parent.mkdir(parents=True, exist_ok=True)
 
     model = spec.build(cfg).to(device)
