@@ -148,7 +148,8 @@ def main() -> None:
                     ptr.append(ptr[-1] + len(nz))
             bar.update(history.shape[0])
 
-    save = {'users': users.astype(np.int64), 'M': np.int64(args.M)}
+    save = {'users': users.astype(np.int64), 'M': np.int64(args.M), 'precision': np.array('bf16' if args.bf16 else 'fp32'),
+            'checkpoint': np.array(str(args.checkpoint)), 'num_steps': np.int64(num_steps)}
     for r, (ptr, items_, cnt_) in sparse.items():
         save[f'{r}_ptr'] = np.asarray(ptr, dtype=np.int64)
         save[f'{r}_item'] = np.concatenate(items_)
