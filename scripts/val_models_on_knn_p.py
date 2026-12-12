@@ -37,11 +37,22 @@ from data import build_dataloaders                                             #
 from models.dreamrec import retrieve                                           # noqa: E402
 from train import EVAL_SEED, seeded                                            # noqa: E402
 from val_ce_vs_sample_diffp import dense_p                                     # noqa: E402
+from val_ce_vs_sample import build_w                                           # noqa: E402
 from val_ce_vs_sample_knn import build_p, history_vectors                      # noqa: E402
 
 F = torch.nn.functional
 METRICS = ('dot', 'cosine', 'l2')
 K_TOP = 50
+
+
+def pick_users(T: list, n: int, seed: int, select: str) -> np.ndarray:
+    """Строки val. all — как в val_ce_vs_sample_knn.py и books_diffusion_p.py; multi — пользователи с ≥ 2 ответами,
+    как основная группа val_ce_vs_sample.py (тот же первый вызов генератора)."""
+    rng = np.random.default_rng(seed)
+    if select == 'multi':
+        idx = np.flatnonzero([len(t) >= 2 for t in T])
+        return idx[rng.choice(len(idx), min(n, len(idx)), replace=False)]
+    return rng.choice(len(T), min(n, len(T)), replace=False)
 
 
 def load(config: str, checkpoint: str, dev):
@@ -64,10 +75,16 @@ def main() -> None:
     ap.add_argument('--p', type=Path, help='npz из books_diffusion_p.py для выдачи по частотам (того же чекпойнта COSMOS)')
     ap.add_argument('--samples', type=int, default=20)
     ap.add_argument('--num-steps', type=int)
-    ap.add_argument('--source', choices=['val', 'last5'], default='val')
-    ap.add_argument('--ks', type=int, nargs='+', default=[50, 200])
-    ap.add_argument('--rs', type=int, nargs='+', default=[1, 5, 25])
+    ap.add_argument('--truth', choices=['knn', 'own'], default='knn',
+                    help='knn — распределение по соседям; own — смесь r-окрестностей собственных ответов '
+                         '(как scripts/val_ce_vs_sample.py)')
+    ap.add_argument('--source', choices=['val', 'last5'], default='val', help='только --truth knn')
+    ap.add_argument('--ks', type=int, nargs='+', default=[50, 200], help='только --truth knn')
+    ap.add_argument('--rs', type=int, nargs='+', help='по умолчанию 1 5 25 (knn) или 5 25 100 500 (own)')
     ap.add_argument('--users', type=int, default=1000)
+    ap.add_argument('--select', choices=['all', 'multi'],
+                    help='all — любые пользователи val; multi — с ≥ 2 ответами, как в val_ce_vs_sample.py; '
+                         'по умолчанию all для knn и multi для own')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--sim-k', type=int, default=500)
     ap.add_argument('--bs', type=int, default=32)
@@ -88,26 +105,33 @@ def main() -> None:
     seqs = list(val['seq'])
     T = [np.asarray(t) for t in val['targets']]
     src = T if args.source == 'val' else [np.asarray(s)[-5:] for s in seqs]
-    U = len(T)
-    users = np.random.default_rng(args.seed).choice(U, min(args.users, U), replace=False)
+    rs = args.rs or ([1, 5, 25] if args.truth == 'knn' else [5, 25, 100, 500])
+    users = pick_users(T, args.users, args.seed, args.select or ('all' if args.truth == 'knn' else 'multi'))
     z = np.load(args.p) if args.p else None
-    if z is not None:
-        assert (z['users'] == users).all(), 'в npz другие пользователи'
+    if z is not None and not (len(z['users']) == len(users) and (z['users'] == users).all()):
+        print(f'{args.p}: в npz другие пользователи — выдача по частотам пропущена '
+              f'(books_diffusion_p.py с тем же --select)', flush=True)
+        z = None
 
-    lab = np.load(ROOT / f'checkpoints/books_kmeans_c{args.sim_k}.npy')
-    Hv = torch.as_tensor(history_vectors(seqs, lab, args.sim_k), device=dev)
-    ut = torch.as_tensor(users, device=dev)
-    sim = Hv[ut] @ Hv.T
-    sim[torch.arange(len(users), device=dev), ut] = -2
-    knn = sim.topk(max(args.ks), 1).indices.cpu().numpy()
     E = torch.tensor(np.asarray(pickle.load(open(ROOT / 'data/processed/books/qwen3-embedding-0.6b_text.pickle', 'rb'))),
                      dtype=torch.float32, device=dev)
     N = E.shape[0]
     Xfull = F.normalize(E - E.mean(0), dim=1)
-    need = np.unique(np.concatenate([src[n] for n in knn.ravel()]))
+    if args.truth == 'knn':
+        lab = np.load(ROOT / f'checkpoints/books_kmeans_c{args.sim_k}.npy')
+        Hv = torch.as_tensor(history_vectors(seqs, lab, args.sim_k), device=dev)
+        ut = torch.as_tensor(users, device=dev)
+        sim = Hv[ut] @ Hv.T
+        sim[torch.arange(len(users), device=dev), ut] = -2
+        knn = sim.topk(max(args.ks), 1).indices.cpu().numpy()
+        need = np.unique(np.concatenate([src[n] for n in knn.ravel()]))
+        grid = [(k, r) for k in args.ks for r in rs]
+    else:
+        need = np.unique(np.concatenate([T[u] for u in users]))
+        grid = [('—', r) for r in rs]
     pos = {int(x): i for i, x in enumerate(need)}
     nt = torch.as_tensor(need, device=dev)
-    nbr = torch.cat([(Xfull[nt[s:s + 1024]] @ Xfull.T).topk(max(args.rs), 1).indices for s in range(0, len(need), 1024)])
+    nbr = torch.cat([(Xfull[nt[s:s + 1024]] @ Xfull.T).topk(max(rs), 1).indices for s in range(0, len(need), 1024)])
 
     ds = build_dataloaders(cos_cfg.data.data_dir, batch_size=1, num_workers=0, seq_len=cos_cfg.data.max_seq_len,
                            padding_idx=cos_cfg.data.padding_idx, splits=('val',), pin_memory=False)['val'].dataset
@@ -131,9 +155,9 @@ def main() -> None:
                 tops[f'COSMOS, 10 сэмплов × 5 ({m})'] = t[:min(10, S), :, :5].permute(1, 0, 2).reshape(B, -1)
             if z is not None:
                 tops['COSMOS, частоты M = 10⁴ (l2)'] = dense_p(z, 'l2', sl, N, dev).topk(K_TOP, 1).indices
-            for k in args.ks:
-                for r in args.rs:
-                    W = build_p(knn[sl, :k], src, nbr, pos, r, N, dev)
+            for k, r in grid:
+                    W = (build_p(knn[sl, :k], src, nbr, pos, r, N, dev) if args.truth == 'knn'
+                         else build_w(nbr, pos, [T[u] for u in users[sl]], r, N))
                     vstar = W.topk(K_TOP, 1).values.sum(1)
                     row = {}
                     for name, t in tops.items():
@@ -150,7 +174,7 @@ def main() -> None:
             print(f'  {start}/{len(users)}', flush=True)
 
     df = pd.DataFrame(rows)
-    out = args.out or ROOT / f'checkpoints/books_models_on_knn_p_{Path(args.cosmos_checkpoint).stem}.csv'
+    out = args.out or ROOT / f'checkpoints/books_models_on_{args.truth}_p_{Path(args.cosmos_checkpoint).stem}.csv'
     df.to_csv(out, index=False)
     names = [c for c in df.columns if c not in ('k', 'r', 'польз.', 'V*')]
     g = df.groupby(['k', 'r'])
@@ -158,7 +182,8 @@ def main() -> None:
                         **{n: g.apply(lambda x: (x[n] / x['V*']).mean() * 100) for n in names}})
     pd.set_option('display.width', 300)
     pd.set_option('display.max_columns', 30)
-    print(f'\nОжидаемый Recall@50 по распределению соседей ({args.source}), % от V*')
+    what = f'по соседям ({args.source})' if args.truth == 'knn' else 'r-окрестности собственных ответов'
+    print(f'\nОжидаемый Recall@50 по распределению: {what}; {len(users)} польз.; % от V*')
     print(tab.round(1).T.to_string())
     print(f'→ {out}')
 

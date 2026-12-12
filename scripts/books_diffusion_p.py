@@ -66,6 +66,8 @@ def main() -> None:
     parser.add_argument('--M', type=int, default=10_000, help='сэмплов на пользователя')
     parser.add_argument('--users', type=int, default=1000, help='сколько пользователей val (как в val_ce_vs_sample_knn.py)')
     parser.add_argument('--all-users', action='store_true', help='все пользователи val')
+    parser.add_argument('--select', choices=['all', 'multi'], default='all',
+                        help='multi — пользователи с ≥ 2 ответами, как в val_ce_vs_sample.py')
     parser.add_argument('--seed', type=int, default=0, help='выбор пользователей; должен совпадать с val_ce_vs_sample_knn.py')
     parser.add_argument('--sample-seed', type=int, default=EVAL_SEED)
     parser.add_argument('--roundings', nargs='+', default=['l2', 'dot', 'cosine'], choices=['l2', 'dot', 'cosine'])
@@ -83,7 +85,8 @@ def main() -> None:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     spec, cfg = load_model_config(config)
     run_dir = Path(cfg.output.dir) / cfg.output.run_name
-    out = args.out or run_dir / f'diffusion_p_{Path(args.checkpoint).stem}_M{args.M}.npz'
+    suffix = '_multi' if args.select == 'multi' and not args.all_users else ''
+    out = args.out or run_dir / f'diffusion_p_{Path(args.checkpoint).stem}_M{args.M}{suffix}.npz'
     out.parent.mkdir(parents=True, exist_ok=True)
 
     model = spec.build(cfg).to(device)
@@ -100,7 +103,13 @@ def main() -> None:
     ds = build_dataloaders(cfg.data.data_dir, batch_size=1, num_workers=0, seq_len=cfg.data.max_seq_len,
                            padding_idx=cfg.data.padding_idx, splits=('val',), pin_memory=False)['val'].dataset
     U = len(ds)
-    users = np.arange(U) if args.all_users else np.random.default_rng(args.seed).choice(U, min(args.users, U), replace=False)
+    if args.all_users:
+        users = np.arange(U)
+    elif args.select == 'multi':                       # как основная группа val_ce_vs_sample.py: пользователи с ≥ 2 ответами
+        idx = np.flatnonzero((ds.targets >= 0).sum(1) >= 2)
+        users = idx[np.random.default_rng(args.seed).choice(len(idx), min(args.users, len(idx)), replace=False)]
+    else:
+        users = np.random.default_rng(args.seed).choice(U, min(args.users, U), replace=False)
     loader = DataLoader(Subset(ds, users.tolist()), batch_size=args.users_per_batch, shuffle=False, num_workers=0)
     n_items = cfg.data.n_items
     new = new_item_mask(cfg.data.data_dir, n_items).to(device)
