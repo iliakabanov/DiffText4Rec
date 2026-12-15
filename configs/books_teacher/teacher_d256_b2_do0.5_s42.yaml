@@ -1,0 +1,46 @@
+seed: 42
+model_type: sasrec    # учитель: SASRec с обучаемыми ID на тёплом каталоге (scripts/teacher_configs.py)
+
+data:
+  data_dir: ./data/processed/books_teacher   # scripts/teacher_split.py: train как books_temporal, val = A (тёплые ответы)
+  padding_idx: 55926
+  n_items: 55926
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 49          # как в пайплайне: длина истории до отсечки ≤ 49
+
+model:
+  d_model: 256
+  n_heads: 2
+  n_layers: 2
+  d_ff: 256
+  dropout: 0.5
+  tie_weights: true
+  loss: ce                 # полная CE
+  neg_ratio: 64            # не используется при ce
+  temperature: 1
+  loss_metric: dot
+  retrieval_metric: dot
+  train_prefixes: true     # каждая позиция предсказывает следующий товар
+  target_window: 1
+  train_items_only: true   # softmax только по тёплым товарам
+  rank_train_items_only: true   # выдача и оценка тоже только среди тёплых
+
+optimizer:
+  name: adam
+  lr: 1e-3
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 50
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 1
+  top_k: [20, 50]
+  select_metric: NDCG@20
+  exclude_seen: false
+
+output:
+  dir: ./checkpoints/books_teacher
+  run_name: teacher_d256_b2_do0.5_s42

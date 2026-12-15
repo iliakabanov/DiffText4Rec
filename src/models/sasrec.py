@@ -134,6 +134,8 @@ class SASRec(nn.Module):
         loss_items:  (n_items,) bool — True у товаров, которые участвуют в softmax лосса (обычно — есть в train);
                      у остальных логит −∞, и обучение их не отталкивает. Действует только в режиме train():
                      val loss и выдача — по всему каталогу. None — весь каталог. Только для loss='ce'.
+        rank_loss_items_only: True — и выдача recommend() только среди loss_items (каталог тёплых товаров:
+                     новые не ранжируются вовсе). Требует loss_items.
     """
 
     def __init__(
@@ -157,8 +159,11 @@ class SASRec(nn.Module):
         freeze_items: bool = False,
         target_window: int = 1,
         loss_items: torch.BoolTensor | None = None,
+        rank_loss_items_only: bool = False,
     ):
         super().__init__()
+        if rank_loss_items_only and loss_items is None:
+            raise ValueError('rank_loss_items_only требует loss_items (train_items_only)')
         if loss_items is not None:
             if loss != 'ce':
                 raise ValueError('loss_items (маска товаров в softmax) требует loss=ce')
@@ -199,6 +204,7 @@ class SASRec(nn.Module):
         self.train_prefixes   = train_prefixes
         self.freeze_items     = freeze_items
         self.target_window    = target_window
+        self.rank_loss_items_only = rank_loss_items_only
         # Не в state_dict: маска выводится из данных, а старые чекпойнты грузятся строго
         self.register_buffer('loss_items', loss_items, persistent=False)
 
@@ -400,6 +406,8 @@ class SASRec(nn.Module):
             scores = F.normalize(h, dim=-1) @ F.normalize(W, dim=-1).T
         else:
             scores = self._logits(h)                                     # (B, n_items)
+        if self.rank_loss_items_only:
+            scores = scores.masked_fill(~self.loss_items, float('-inf'))  # только тёплый каталог
         return scores.topk(top_k, dim=-1).indices                        # (B, top_k)
 
     # ------------------------------------------------------------------ #
@@ -441,6 +449,7 @@ class SASRec(nn.Module):
             **({'freeze_items': True} if self.freeze_items else {}),
             **({'target_window': self.target_window} if self.target_window > 1 else {}),
             **({'loss_items': int(self.loss_items.sum())} if self.loss_items is not None else {}),
+            **({'rank_loss_items_only': True} if self.rank_loss_items_only else {}),
             **(self.items.info if self.items is not None else {}),
         }
 

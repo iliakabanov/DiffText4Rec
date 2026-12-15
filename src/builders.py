@@ -68,6 +68,7 @@ class SASRecModelConfig:
     freeze_items: bool = False    # true — эмбеддинги товаров остаются случайными N(0, 0.02), не обучаются
     target_window: int = 1        # W: сколько следующих товаров правильны; > 1 требует train_prefixes и loss: ce
     train_items_only: bool = False   # true — в softmax лосса только товары из train (см. SASRec.loss_items)
+    rank_train_items_only: bool = False   # true — и выдача только среди товаров из train (требует train_items_only)
 
 
 @dataclass
@@ -105,6 +106,7 @@ def build_sasrec(cfg: SASRecConfig) -> SASRec:
         freeze_items=m.freeze_items,
         target_window=m.target_window,
         loss_items=_loss_items(cfg),
+        rank_loss_items_only=m.rank_train_items_only,
     )
 
 
