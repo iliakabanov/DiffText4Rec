@@ -46,10 +46,14 @@ def round_samples(samples: torch.Tensor, items: torch.Tensor, metric: str,
 @torch.no_grad()
 def sample_counts_by_metric(model, history: torch.LongTensor, mask: torch.FloatTensor, grid: Sequence[int],
                             num_steps: int | None, samples_per_call: int, metrics: Sequence[str],
-                            w_cfg: float | None = None) -> dict[str, dict[int, torch.Tensor]]:
+                            w_cfg: float | None = None,
+                            subsets: dict[str, torch.LongTensor] | None = None) -> dict[str, dict[int, torch.Tensor]]:
     """
     Счётчики округлённых сэмплов (B, n_items), int32: {метрика округления: {M: счётчики}}. Все метрики
     округляют одни и те же сэмплы; M из grid — вложенные префиксы одного прогона.
+
+    Метрика вида 'l2@warm' — округление только среди товаров subsets['warm'] (номера каталога); счётчики — всё
+    равно (B, n_items), вне подмножества нули.
 
     Сэмплы идут порциями по samples_per_call на пользователя (model.sample_many): за вызов через денойзер
     проходит B · samples_per_call строк — по нему подбирается память. Границы порций совпадают с точками grid.
@@ -71,7 +75,12 @@ def sample_counts_by_metric(model, history: torch.LongTensor, mask: torch.FloatT
             n = min(samples_per_call, stop - done)
             samples = model.sample_many(history, mask, n, num_steps, w_cfg)
             for m in metrics:
-                nearest = round_samples(samples, items, m)                          # (n, B)
+                metric, _, sub = m.partition('@')
+                if sub:                                                             # только среди подмножества
+                    ids = subsets[sub]
+                    nearest = ids[round_samples(samples, items[ids], metric)]
+                else:
+                    nearest = round_samples(samples, items, metric)                 # (n, B)
                 counts[m].scatter_add_(1, nearest.T, torch.ones_like(nearest.T, dtype=torch.int32))
             done += n
         for m in metrics:

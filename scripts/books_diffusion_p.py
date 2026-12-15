@@ -5,10 +5,10 @@
 ближайшего товара (по умолчанию по l2, dot и cosine — одни и те же сэмплы), p̂_i = (число сэмплов в товаре i) / M.
 Это оценка распределения выученного сэмплера после округления до товара (src/frequencies.py).
 
-Пользователи — те же, что в scripts/val_ce_vs_sample_knn.py: np.random.default_rng(--seed).choice(U, --users),
-порядок строк val_data.df (или все пользователи val с --all-users).
+Пользователи — первые --users test в фиксированном порядке (scripts/truth_split.py; те же, что в опытах с истинами,
+scripts/truths.py). Округление 'l2@warm' — только к тёплым товарам (для истины учителя).
 
-Выход (--out, по умолчанию <output.dir>/<run_name>/diffusion_p_<чекпойнт>_M<M>.npz) — разреженно по пользователям:
+Выход (--out, по умолчанию <output.dir>/<run_name>/diffusion_p_<чекпойнт>_M<M>_test<N>.npz) — разреженно по пользователям:
   users                — номера строк val;
   <округление>_ptr     — (n_users + 1,) границы пользователя в массивах ниже;
   <округление>_item    — товары с ненулевым счётчиком;
@@ -19,7 +19,7 @@
 истории и в новых товарах, Recall@50 выдачи по частотам по собственным ответам (матожидание по порядку внутри
 групп равных).
 
-    python scripts/books_diffusion_p.py                                   # COSMOS books, latest.pt, M = 10⁴, 1000 польз.
+    python scripts/books_diffusion_p.py --checkpoint best.pt              # COSMOS books, M = 10⁴, первые 1000 test
     python scripts/books_diffusion_p.py --users 64 --M 1000 --bf16        # быстрая проверка
 """
 from __future__ import annotations
@@ -64,13 +64,11 @@ def main() -> None:
     parser.add_argument('config', nargs='?', type=Path, default=Path(DEFAULT_CONFIG))
     parser.add_argument('--checkpoint', default='latest.pt', help='имя файла в <output.dir>/<run_name>/ (у COSMOS — latest)')
     parser.add_argument('--M', type=int, default=10_000, help='сэмплов на пользователя')
-    parser.add_argument('--users', type=int, default=1000, help='сколько пользователей val (как в val_ce_vs_sample_knn.py)')
-    parser.add_argument('--all-users', action='store_true', help='все пользователи val')
-    parser.add_argument('--select', choices=['all', 'multi'], default='all',
-                        help='multi — пользователи с ≥ 2 ответами, как в val_ce_vs_sample.py')
-    parser.add_argument('--seed', type=int, default=0, help='выбор пользователей; должен совпадать с val_ce_vs_sample_knn.py')
+    parser.add_argument('--users', type=int, default=1000, help='первые N пользователей test (scripts/truth_split.py)')
     parser.add_argument('--sample-seed', type=int, default=EVAL_SEED)
-    parser.add_argument('--roundings', nargs='+', default=['l2', 'dot', 'cosine'], choices=['l2', 'dot', 'cosine'])
+    parser.add_argument('--roundings', nargs='+', default=['l2', 'l2@warm'],
+                        choices=['l2', 'dot', 'cosine', 'l2@warm', 'dot@warm', 'cosine@warm'],
+                        help='@warm — округление только к тёплым товарам')
     parser.add_argument('--num-steps', type=int, help='шагов DDPM; по умолчанию eval.num_sample_steps конфига')
     parser.add_argument('--users-per-batch', type=int, default=32)
     parser.add_argument('--samples-per-call', type=int, default=500,
@@ -85,8 +83,7 @@ def main() -> None:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     spec, cfg = load_model_config(config)
     run_dir = Path(cfg.output.dir) / cfg.output.run_name
-    suffix = '_multi' if args.select == 'multi' and not args.all_users else ''
-    out = args.out or run_dir / f'diffusion_p_{Path(args.checkpoint).stem}_M{args.M}{suffix}.npz'
+    out = args.out or run_dir / f'diffusion_p_{Path(args.checkpoint).stem}_M{args.M}_test{args.users}.npz'
     out.parent.mkdir(parents=True, exist_ok=True)
 
     model = spec.build(cfg).to(device)
@@ -103,16 +100,11 @@ def main() -> None:
     ds = build_dataloaders(cfg.data.data_dir, batch_size=1, num_workers=0, seq_len=cfg.data.max_seq_len,
                            padding_idx=cfg.data.padding_idx, splits=('val',), pin_memory=False)['val'].dataset
     U = len(ds)
-    if args.all_users:
-        users = np.arange(U)
-    elif args.select == 'multi':                       # как основная группа val_ce_vs_sample.py: пользователи с ≥ 2 ответами
-        idx = np.flatnonzero((ds.targets >= 0).sum(1) >= 2)
-        users = idx[np.random.default_rng(args.seed).choice(len(idx), min(args.users, len(idx)), replace=False)]
-    else:
-        users = np.random.default_rng(args.seed).choice(U, min(args.users, U), replace=False)
+    users = np.load(ROOT / 'data/processed/books_truth/test_rows.npy')[:args.users]
     loader = DataLoader(Subset(ds, users.tolist()), batch_size=args.users_per_batch, shuffle=False, num_workers=0)
     n_items = cfg.data.n_items
     new = new_item_mask(cfg.data.data_dir, n_items).to(device)
+    subsets = {'warm': (~new).nonzero().squeeze(1)}
     num_steps = args.num_steps or cfg.eval.num_sample_steps
 
     print(f'{config.stem} → {cfg.output.run_name}, чекпойнт {args.checkpoint} (эпоха {epoch}); пользователей {len(users):,} '
@@ -130,7 +122,7 @@ def main() -> None:
             targets = batch['targets'].to(device)
             real = history < n_items
             counts = sample_counts_by_metric(model, history, mask, (args.M,), num_steps,
-                                             min(args.samples_per_call, args.M), args.roundings)
+                                             min(args.samples_per_call, args.M), args.roundings, subsets=subsets)
             for r in args.roundings:
                 c = counts[r][args.M]                                                     # (B, n_items) int32
                 p = c.float() / args.M

@@ -1,11 +1,11 @@
 """
-Конфиги учителя (SASRec с обучаемыми ID на тёплом каталоге) для data/processed/books_teacher (scripts/teacher_split.py).
+Конфиги учителя (SASRec с обучаемыми ID на тёплом каталоге) для data/processed/books_truth (scripts/truth_split.py).
 
 Поиск: --n случайных конфигураций из сетки размерность × число блоков × dropout, один сид (--seed);
 сиды лучшей: --seeds-for <run_name> --seeds 43 44 — та же конфигурация с другими сидами.
 Общее для всех: полная CE по тёплому каталогу (train_items_only), лосс на каждой позиции (train_prefixes),
 выдача и оценка — тоже только среди тёплых (rank_train_items_only), Adam lr 1e-3, батч 256, фиксированное число эпох
-без ранней остановки, оценка на A каждую эпоху, best.pt — по NDCG@20 (ранжирование dot). Длина истории — как в
+без ранней остановки, оценка на val-select каждую эпоху, best.pt — по NDCG@20 (ранжирование dot). Длина истории — как в
 пайплайне (49). FFN блока шириной d (как в исходном SASRec).
 
     python scripts/teacher_configs.py                       # 10 конфигураций поиска + команды запуска
@@ -19,7 +19,7 @@ import random
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / 'configs/books_teacher'
+OUT = ROOT / 'configs/books_truth'
 
 GRID = {'d_model': (64, 128, 256), 'n_layers': (2, 3), 'dropout': (0.1, 0.3, 0.5)}
 
@@ -28,7 +28,7 @@ seed: {seed}
 model_type: sasrec    # учитель: SASRec с обучаемыми ID на тёплом каталоге (scripts/teacher_configs.py)
 
 data:
-  data_dir: ./data/processed/books_teacher   # scripts/teacher_split.py: train как books_temporal, val = A (тёплые ответы)
+  data_dir: ./data/processed/books_truth   # scripts/truth_split.py: train как books_temporal, val = val-select (тёплые ответы)
   padding_idx: 55926
   n_items: 55926
   batch_size: 256
@@ -68,7 +68,7 @@ eval:
   exclude_seen: false
 
 output:
-  dir: ./checkpoints/books_teacher
+  dir: ./checkpoints/books_truth
   run_name: {run_name}
 """
 
@@ -106,7 +106,7 @@ def main() -> None:
     for n in names:
         print(f'  {n}')
     print('\nЗапуск одной строкой:')
-    print(' && '.join(f'python src/train.py --config configs/books_teacher/{n}.yaml' for n in names))
+    print(' && '.join(f'python src/train.py --config configs/books_truth/{n}.yaml' for n in names))
 
 
 if __name__ == '__main__':

@@ -89,7 +89,9 @@ def load_model(config: str, checkpoint: str, dev):
 class Setup:
     """Данные, эмбеддинги, пространства S_d и обученные модели."""
 
-    def __init__(self, args, users: np.ndarray):
+    def __init__(self, args, users: np.ndarray, items: np.ndarray | None = None):
+        """items — номера товаров каталога, которые остаются (например, тёплые); тогда пространства S_d (и PCA)
+        строятся только по ним, и номера товаров везде — позиции в items. self.T при этом не перенумеровывается."""
         sys.stdout.reconfigure(encoding='utf-8')
         os.chdir(ROOT)
         torch.backends.cuda.matmul.allow_tf32 = False                   # честный fp32
@@ -102,6 +104,8 @@ class Setup:
         self.T = [np.asarray(t) for t in val['targets']]
         E = torch.tensor(np.asarray(pickle.load(open(ROOT / 'data/processed/books/qwen3-embedding-0.6b_text.pickle', 'rb'))),
                          dtype=torch.float32, device=dev)
+        if items is not None:
+            E = E[torch.as_tensor(items, device=dev)]
         self.N = E.shape[0]
         self.Xfull = F.normalize(E - E.mean(0), dim=1)
         X0 = F.normalize(E, dim=1)
@@ -128,21 +132,24 @@ class Setup:
         return nbr, {int(x): i for i, x in enumerate(items)}
 
     @torch.no_grad()
-    def model_tops(self, batch) -> dict[tuple[str, int], torch.Tensor]:
-        """Выдачи обученных моделей: (способ, d) → (B, L) или (S, B, L) по сэмплам; плюс частоты."""
+    def model_tops(self, batch, allowed: torch.Tensor | None = None) -> dict[tuple[str, int], torch.Tensor]:
+        """Выдачи обученных моделей: (способ, d) → (B, L) или (S, B, L) по сэмплам; плюс частоты.
+        allowed — номера товаров каталога, среди которых выдача (например, тёплые); номера в ответе — каталога."""
         a, dev = self.args, self.dev
         history, mask = batch['history'].to(dev), batch['mask'].to(dev)
         B = history.shape[0]
+        sub = (lambda t: t) if allowed is None else (lambda t: t[allowed])          # таблица товаров → подмножество
+        back = (lambda i: i) if allowed is None else (lambda i: allowed[i])          # номера подмножества → каталога
         tops = {}
         for d, (m, cfg, _) in self.sasrec.items():
-            tops[('SASRec', d)] = retrieve(m(history, mask), m._item_table(), cfg.model.retrieval_metric, K_TOP)
+            tops[('SASRec', d)] = back(retrieve(m(history, mask), sub(m._item_table()), cfg.model.retrieval_metric, K_TOP))
         for d, (m, cfg, _) in self.cosmos.items():
             steps = a.num_steps or cfg.eval.num_sample_steps
-            items = m.items.table
+            items = sub(m.items.table)
             x = m.sample_many(history, mask, a.samples, steps).float()                       # (S, B, d)
             flat = x.reshape(a.samples * B, -1)
             for met in METRICS:
-                t = retrieve(flat, items, met, K_TOP).view(a.samples, B, K_TOP)
+                t = back(retrieve(flat, items, met, K_TOP)).view(a.samples, B, K_TOP)
                 tops[(f'COSMOS, 1 сэмпл ({met})', d)] = t
                 tops[(f'COSMOS, 10 сэмплов × 5 ({met})', d)] = t[:min(10, a.samples), :, :5].permute(1, 0, 2).reshape(B, -1)
             if a.freq_M:
@@ -154,7 +161,7 @@ class Setup:
                     near = round_samples(s, items, 'l2')                                     # (n, B)
                     counts.scatter_add_(1, near.T, torch.ones_like(near.T, dtype=torch.int32))
                     done += n
-                tops[(f'COSMOS, частоты M = {a.freq_M:,} (l2)', d)] = counts.float().topk(K_TOP, 1).indices
+                tops[(f'COSMOS, частоты M = {a.freq_M:,} (l2)', d)] = back(counts.float().topk(K_TOP, 1).indices)
         return tops
 
     def ideal(self, W: torch.Tensor, X: torch.Tensor, wt: torch.Tensor, cen: torch.Tensor) -> dict[str, torch.Tensor]:

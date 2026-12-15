@@ -21,10 +21,13 @@
      оценки считаются по пулу книг (--pool-p самых вероятных + --pool-s ближайших к каждому текущему v, пул
      обновляется каждые --every шагов), а точный R по всему каталогу — каждые --every шагов; берётся лучший.
 Для единичных эмбеддингов порядок по l2 и по ⟨v, e⟩ совпадает, поэтому достижимые выдачи — «первые 50 по линейной
-функции», ровно как у обеих моделей. Пространства S_d и истинные распределения — как в scripts/table_truth.py. fp32.
+функции», ровно как у обеих моделей. Пространства S_d — как в scripts/truth_tables.py, истины и пользователи (первые
+--users из test, scripts/truth_split.py) — scripts/truths.py: own и knn — полный каталог, teacher — тёплый. fp32.
+Выход: checkpoints/books_truth/best_vector_<истина>_test<N>.csv — по пользователям.
 
     python scripts/val_best_vector.py --truth own
     python scripts/val_best_vector.py --truth knn
+    python scripts/val_best_vector.py --truth teacher                # нужен checkpoints/books_truth/teacher_p.npz
 """
 from __future__ import annotations
 
@@ -38,9 +41,8 @@ import pandas as pd
 import torch
 
 from truth_tables import K_TOP, ROOT, Setup, common_args
+from truths import Truth, catalog_items, test_users, truth_args
 from val_between_purity import fit_ce
-from val_ce_vs_sample import build_w
-from val_ce_vs_sample_knn import build_p, history_vectors, interests
 
 F = torch.nn.functional
 KINDS = ('v_CE', 'среднее p', 'CE на top-50 p', 'центр интереса', 'середина пары центров', 'книга')
@@ -273,13 +275,8 @@ def report_displacers(df: pd.DataFrame, params: list[str]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     common_args(ap)
-    ap.set_defaults(users=1000, sasrec=[], cosmos=[], dims=[1024, 256, 64, 16])
-    ap.add_argument('--truth', choices=['own', 'knn'], required=True)
-    ap.add_argument('--rs', type=int, nargs='+', help='по умолчанию 5 25 100 500 (own) или 1 5 25 (knn)')
-    ap.add_argument('--ks', type=int, nargs='+', default=[50, 200], help='число соседей (knn)')
-    ap.add_argument('--source', choices=['val', 'last5'], default='val')
-    ap.add_argument('--sim-k', type=int, default=500)
-    ap.add_argument('--interest-k', type=int, default=200)
+    ap.set_defaults(users=5000, sasrec=[], cosmos=[], dims=[1024, 256, 64, 16])
+    truth_args(ap)
     ap.add_argument('--pair-top', type=int, default=12, help='середины пар среди стольких самых весомых интересов')
     ap.add_argument('--item-cand', type=int, default=256, help='книг-кандидатов (самые вероятные)')
     ap.add_argument('--starts', type=int, default=8, help='стартов оптимизации: v_CE + лучшие кандидаты')
@@ -298,29 +295,14 @@ def main() -> None:
     ap.add_argument('--mix-chunk', type=int, default=256, help='строк в одной оптимизации CE интересов')
     ap.add_argument('--out', type=Path)
     args = ap.parse_args()
-    rs = args.rs or ([5, 25, 100, 500] if args.truth == 'own' else [1, 5, 25])
-    grid = [{'r': r} for r in rs] if args.truth == 'own' else [{'k': k, 'r': r} for k in args.ks for r in rs]
 
-    T = [np.asarray(t) for t in pd.read_pickle(ROOT / 'data/processed/books_temporal/val_data.df')['targets']]
-    rng = np.random.default_rng(args.seed)
-    users = np.sort(rng.choice(len(T), min(args.users, len(T)), replace=False))
-    S = Setup(args, users)
+    users = test_users(args.users)                                       # первые N test — одни и те же во всех опытах
+    items = catalog_items(args.truth)
+    S = Setup(args, users, items)
     torch.manual_seed(args.seed)
-
-    if args.truth == 'own':
-        nbr, pos = S.neighbours(np.unique(np.concatenate([S.T[u] for u in users])), max(rs))
-    else:
-        src = S.T if args.source == 'val' else [np.asarray(s)[-5:] for s in S.seqs]
-        lab_sim = np.load(ROOT / f'checkpoints/books_kmeans_c{args.sim_k}.npy')
-        Hv = torch.as_tensor(history_vectors(S.seqs, lab_sim, args.sim_k), device=S.dev)
-        kmax = max(args.ks)
-        ut = torch.as_tensor(users, device=S.dev)
-        sim = Hv[ut] @ Hv.T
-        sim[torch.arange(len(ut), device=S.dev), ut] = -2                              # без самого себя
-        knn = sim.topk(kmax, 1).indices.cpu().numpy()
-        del sim
-        nbr, pos = S.neighbours(np.unique(np.concatenate([src[n] for n in np.unique(knn)])), max(rs))
-        lab_int = torch.as_tensor(np.load(ROOT / f'checkpoints/books_kmeans_c{args.interest_k}.npy'), device=S.dev)
+    truth = Truth(args, S, users, items)
+    grid = truth.grid
+    print(f'{args.truth}: пользователей test {len(users):,}, каталог {S.N:,} товаров, параметры {grid}', flush=True)
 
     rows, t0 = [], time.time()
     for s in range(0, len(users), args.bs):
@@ -328,25 +310,16 @@ def main() -> None:
         ub = users[sl]
         targets = [S.T[u] for u in ub]
         for g in grid:
-            r = g['r']
-            W = build_w(nbr, pos, targets, r, S.N) if args.truth == 'own' else \
-                build_p(knn[sl, :g['k']], src, nbr, pos, r, S.N, S.dev)
+            r = g.get('r', 0)
+            W = truth.p(sl, g)
             vstar = W.topk(K_TOP, 1).values.sum(1)
             W50 = torch.zeros_like(W).scatter_(1, W.topk(K_TOP, 1).indices, W.topk(K_TOP, 1).values)
             W50 = W50 / W50.sum(1, keepdim=True)
             if args.mixing:
-                Wc, owner, cen_ids = components(W, args.truth, targets, nbr, pos, r,
-                                                lab_int if args.truth == 'knn' else None, args.mix_mass)
+                Wc, owner, cen_ids = components(W, args.truth, targets, truth.nbr, truth.pos, r, truth.lab_int,
+                                                args.mix_mass)
             for d, X in S.X.items():
-                if args.truth == 'own':
-                    fmax = max(len(t) for t in targets)
-                    wt = torch.zeros(len(ub), fmax, device=S.dev)
-                    cen = torch.zeros(len(ub), fmax, d, device=S.dev)
-                    for b, t in enumerate(targets):
-                        wt[b, :len(t)] = 1.0 / len(t)
-                        cen[b, :len(t)] = F.normalize(X[nbr[[pos[int(x)] for x in t], :r]].mean(1), dim=1)
-                else:
-                    wt, cen = interests(W, X, lab_int, args.interest_k)
+                wt, cen = truth.interests(W, X, sl, g)
                 v_ce = fit_ce(X, W, F.normalize(W @ X, dim=1), None, args.steps, args.lr)
                 v_tr = fit_ce(X, W50, F.normalize(W50 @ X, dim=1), None, args.steps, args.lr)
                 with torch.no_grad():
@@ -381,7 +354,8 @@ def main() -> None:
         print(f'  {sl[-1] + 1:,}/{len(users):,}  {time.time() - t0:.0f} с', flush=True)
 
     df = pd.DataFrame(rows)
-    out = args.out or ROOT / f'checkpoints/books_best_vector_{args.truth}.csv'
+    out = args.out or ROOT / f'checkpoints/books_truth/best_vector_{args.truth}_test{len(users)}.csv'
+    out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out, index=False)
     bad = df['R_max'] > df['V*'] + 1e-5
     assert not bad.any(), f'R_max > V* у {bad.sum()} строк — ошибка'

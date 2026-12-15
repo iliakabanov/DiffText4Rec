@@ -2,7 +2,7 @@ seed: 42
 model_type: sasrec    # учитель: SASRec с обучаемыми ID на тёплом каталоге (scripts/teacher_configs.py)
 
 data:
-  data_dir: ./data/processed/books_teacher   # scripts/teacher_split.py: train как books_temporal, val = A (тёплые ответы)
+  data_dir: ./data/processed/books_truth   # scripts/truth_split.py: train как books_temporal, val = val-select (тёплые ответы)
   padding_idx: 55926
   n_items: 55926
   batch_size: 256
@@ -10,10 +10,10 @@ data:
   max_seq_len: 49          # как в пайплайне: длина истории до отсечки ≤ 49
 
 model:
-  d_model: 64
+  d_model: 128
   n_heads: 2
-  n_layers: 3
-  d_ff: 64
+  n_layers: 2
+  d_ff: 128
   dropout: 0.5
   tie_weights: true
   loss: ce                 # полная CE
@@ -42,5 +42,5 @@ eval:
   exclude_seen: false
 
 output:
-  dir: ./checkpoints/books_teacher
-  run_name: teacher_d64_b3_do0.5_s42
+  dir: ./checkpoints/books_truth
+  run_name: teacher_d128_b2_do0.5_s42

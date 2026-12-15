@@ -1,20 +1,20 @@
 """
 Учитель — ансамбль SASRec с ID (scripts/teacher_configs.py, сиды лучшей конфигурации): калибровка, проверки и
-третья «истина» p_T для оценочных пользователей (data/processed/books_teacher, scripts/teacher_split.py).
+третья «истина» p_T для пользователей test (сплит scripts/truth_split.py, data/processed/books_truth).
 
 Всё на тёплом каталоге (товары train), в fp32. Логиты ансамбля — среднее логитов (dot) моделей по тёплым товарам.
-  A (val_data.df)   — качество: каждая модель, ансамбль, популярность среди тёплых, текстовый SASRec (выдача только
-                      среди тёплых); NDCG@20 (основная), Recall@50.
-  B (calib_data.df) — температура τ: p = softmax(логиты / τ), минимум NLL тёплых ответов с весом 1/|F| на ответ
+  val-select (val_data.df)  — качество: каждая модель, ансамбль, популярность среди тёплых, текстовый SASRec (выдача
+                      только среди тёплых); NDCG@20 (основная), Recall@50.
+  val-calib (calib_data.df) — температура τ: p = softmax(логиты / τ), минимум NLL тёплых ответов с весом 1/|F| на ответ
                       (сумма по пользователю = 1); для сравнения τ только по первому ответу. Проверки при τ:
                       средняя масса top-50 против Recall@50; таблица надёжности (корзины по p: предсказанная масса
                       против доли ответов, вес 1/|F|); кривая покрытия — доля ответов в top-M, M₅₀ / M₈₀ / M₉₅ —
                       наименьшее M, при котором доля ≥ 50 / 80 / 95 %.
-  оценочные (eval_data.df) — логиты ансамбля по тёплым товарам → npz (p_T = softmax(логиты / τ), см. load_teacher_p);
-                      метрики учителя на их тёплых ответах только записываются.
+  test (первые --users)    — логиты ансамбля по тёплым товарам → npz (p_T = softmax(логиты / τ), см. load_teacher_p);
+                      ответы для p_T не нужны; метрики учителя на тёплых ответах тех, у кого они есть, только записываются.
 
-    python scripts/teacher_calibrate.py --runs configs/books_teacher/teacher_d256_b2_do0.3_s42.yaml \\
-        configs/books_teacher/teacher_d256_b2_do0.3_s43.yaml configs/books_teacher/teacher_d256_b2_do0.3_s44.yaml
+    python scripts/teacher_calibrate.py --runs configs/books_truth/teacher_<лучшая>_s42.yaml \\
+        configs/books_truth/teacher_<лучшая>_s43.yaml configs/books_truth/teacher_<лучшая>_s44.yaml
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from evaluate import set_metrics            # noqa: E402
 from truth_tables import load_model         # noqa: E402
 
 F = torch.nn.functional
-DATA = ROOT / 'data/processed/books_teacher'
+DATA = ROOT / 'data/processed/books_truth'
 COVER = (0.5, 0.8, 0.95)
 
 
@@ -96,9 +96,10 @@ def main() -> None:
     ap.add_argument('--runs', nargs='+', required=True, help='конфиги моделей ансамбля')
     ap.add_argument('--ckpt', default='best.pt', help='чекпойнт; random — только проверка кода')
     ap.add_argument('--text-sasrec', default='configs/books_temporal/sasrec_text_std_cosine.yaml:latest.pt')
-    ap.add_argument('--limit', type=int, default=0, help='только первые N пользователей A и B (проверка кода)')
+    ap.add_argument('--limit', type=int, default=0, help='только первые N пользователей val-select и val-calib (проверка кода)')
+    ap.add_argument('--users', type=int, default=5000, help='логиты для первых N пользователей test')
     ap.add_argument('--bs', type=int, default=256)
-    ap.add_argument('--out', type=Path, default=ROOT / 'checkpoints/books_teacher/teacher_p.npz')
+    ap.add_argument('--out', type=Path, default=ROOT / 'checkpoints/books_truth/teacher_p.npz')
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     os.chdir(ROOT)
@@ -112,10 +113,14 @@ def main() -> None:
     pos[warm] = torch.arange(W, device=dev)
     A = pd.read_pickle(DATA / 'val_data.df')
     B = pd.read_pickle(DATA / 'calib_data.df')
-    E = pd.read_pickle(DATA / 'eval_data.df')
+    rows_test = np.load(DATA / 'test_rows.npy')[:args.users]                  # первые N test в фиксированном порядке
+    E = pd.read_pickle(ROOT / 'data/processed/books_temporal/val_data.df').iloc[rows_test].copy()
+    E['val_row'] = rows_test
+    wnp = warm.cpu().numpy()
+    E['targets_warm'] = [[t for t in ts if wnp[t]] for ts in E['targets']]
     if args.limit:
         A, B = A.iloc[:args.limit], B.iloc[:args.limit]
-    print(f'Тёплых товаров {W:,}; A {len(A):,}, B {len(B):,}, оценочных {len(E):,}', flush=True)
+    print(f'Тёплых товаров {W:,}; val-select {len(A):,}, val-calib {len(B):,}, test {len(E):,}', flush=True)
     print('Ансамбль:', flush=True)
     ens = Ensemble(args.runs, args.ckpt, warm, dev)
     report = {'runs': args.runs, 'ckpt': args.ckpt, 'warm_items': W}
@@ -236,7 +241,7 @@ def main() -> None:
     print('Таблица надёжности (на пользователя, сумма по корзинам = 1):')
     print(rel.round(4).to_string(index=False))
 
-    # ---------------- оценочные: p_T ----------------
+    # ---------------- test: p_T ----------------
     logits, rows = [], []
     with torch.no_grad():
         for b in batches(E, ens.seq_len, ens.pad, args.bs, 'targets_warm', dev):
@@ -245,14 +250,14 @@ def main() -> None:
             tw = to_warm(b['targets'], pos)
             if (tw >= 0).any():
                 rows.append((metrics(z, tw), int(((tw >= 0).sum(1) > 0).sum())))
-    report['eval_users_metrics'] = avg(rows)
+    report['test_users_metrics'] = avg(rows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.out, users=E['val_row'].to_numpy(), logits=torch.cat(logits).numpy(),
+    np.savez(args.out, users=E['val_row'].to_numpy(), logits=torch.cat(logits).numpy(),
                         warm_ids=ens.warm_ids.cpu().numpy(), n_items=warm.shape[0], tau=tau, tau_first=tau_first,
                         **{k: v for k, v in cover.items()}, report=json.dumps(report, ensure_ascii=False))
     args.out.with_suffix('.json').write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
-    print(f'\nОценочные (тёплые ответы, только для отчёта): '
-          + ', '.join(f'{k} {v:.4f}' for k, v in report['eval_users_metrics'].items() if k in ('NDCG@20', 'Recall@50')))
+    print(f'\ntest (тёплые ответы, только для отчёта): '
+          + ', '.join(f'{k} {v:.4f}' for k, v in report['test_users_metrics'].items() if k in ('NDCG@20', 'Recall@50')))
     print(f'→ {args.out} (+ .json)')
 
 

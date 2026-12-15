@@ -64,6 +64,8 @@ def build_p(neigh: np.ndarray, T: list, nbr: torch.Tensor, pos: dict, r: int, N:
         idx, wts = [], []
         for n in nb:
             t = T[n]
+            if len(t) == 0:                                  # у соседа нет ответов (тёплый каталог) — масса < 1
+                continue
             rows = nbr[[pos[int(x)] for x in t], :r].reshape(-1)
             idx.append(rows)
             wts.append(torch.full((len(rows),), 1.0 / (len(nb) * len(t) * r), device=dev))
