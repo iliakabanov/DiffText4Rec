@@ -34,6 +34,7 @@ def load(truth: str, n: int) -> pd.DataFrame | None:
     f = DIR / f'best_vector_{truth}_test{n}.csv'
     if f.exists():
         x = pd.read_csv(f)
+        x['R_max'] = x[['R_max', 'R лучшего кандидата']].max(1)          # ничьи на 50-м месте (старые прогоны)
         for c, name in IDEAL.items():
             parts.append(pd.DataFrame({**{p: x[p] for p in params}, 'd': x['d'], 'способ': name, 'польз.': x['польз.'],
                                        '%': x[c] / x['V*'] * 100, 'V*': x['V*']}))

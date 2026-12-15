@@ -341,6 +341,7 @@ def main() -> None:
                     order = Rc[:, 1:].argsort(1, descending=True)[:, :args.starts - 1] + 1
                     V0 = torch.cat([Vc[:, :1], Vc.gather(1, order[..., None].expand(-1, -1, d))], 1)
                 r_max, v_max = refine(W, X, V0, args)                                    # старты включают лучшего кандидата
+                r_max = torch.maximum(r_max, r_cand)               # ничьи на 50-м месте: R старта может отличаться на 1 книгу
                 with torch.no_grad():
                     disp = displacers(W, X, {'v_CE': v_ce, 'v_max': v_max}, wt, cen, args.mid_cap) if args.displacers \
                         else [{}] * len(ub)
