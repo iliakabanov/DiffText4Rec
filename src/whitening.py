@@ -339,10 +339,12 @@ def preprocess_items(
     scale_std: str,
     cache_base: str | Path | None,
     eps: float = 1e-8,
+    l2_normalize: bool = False,
 ) -> np.ndarray:
     """
     Таблица товаров (N, D) → (N, pca или D) float32: центрирование, проекция PCA и масштаб — каждый шаг
     по своему флагу (см. docstring модуля). Статистики считаются по всем строкам emb_raw.
+    l2_normalize — в конце нормировать каждую строку (центрированные Qwen + это = пространство S_d опытов с истинами).
 
     cache_base нужен только при pca: из кэша берутся mu и V (файл <cache_base>_k<pca>_pc.npz
     load_or_compute_whitening; его scale не используется — std считается здесь, это дёшево).
@@ -365,6 +367,8 @@ def preprocess_items(
         var = x.var(axis=0)                       # вокруг среднего координаты: от center не зависит
         scale = np.sqrt(var) if scale_std == 'per_component' else np.sqrt(var.mean())
         x = x / (scale + eps)
+    if l2_normalize:
+        x = x / (np.linalg.norm(x, axis=1, keepdims=True) + eps)
     return x.astype(np.float32)
 
 

@@ -135,6 +135,7 @@ class ATGDataset(Dataset):
             'history': torch.from_numpy(self.history[idx]),    # int64 (seq_len,)
             'target':  torch.tensor(self.target[idx], dtype=torch.long),  # int64 scalar
             'mask':    torch.from_numpy(self.mask[idx]),       # float32 (seq_len,)
+            'row':     torch.tensor(idx, dtype=torch.long),    # номер строки файла (модели с wants_rows)
         }
         if self.targets is not None:
             item['targets'] = torch.from_numpy(self.targets[idx])          # int64 (T,)

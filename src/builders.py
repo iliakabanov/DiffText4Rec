@@ -231,10 +231,12 @@ class ItemPreprocessConfig:
     center:    bool          # true — вычесть среднее по товарам
     pca:       int | None    # k — проекция на топ-k главных компонент; null — без проекции
     scale_std: str           # global — один std на все координаты; per_component — свой у каждой; none — без масштаба
+    l2_normalize: bool = False   # true — в конце нормировать строки (S_d опытов с истинами: center + l2_normalize)
 
 
 def _preprocess_kwargs(p: ItemPreprocessConfig) -> dict:
-    return dict(center=p.center, pca=p.pca, scale_std=p.scale_std)
+    return dict(center=p.center, pca=p.pca, scale_std=p.scale_std,
+                **({'l2_normalize': True} if p.l2_normalize else {}))
 
 
 # --------------------------------------------------------------------------- #
@@ -602,6 +604,74 @@ def build_sasrec_delta(cfg: SASRecDeltaConfig) -> SASRec:
 # --------------------------------------------------------------------------- #
 # Реестр
 # --------------------------------------------------------------------------- #
+# SASRecDistill — текстовый SASRec на мягких целях учителя (кросс-фиттинг), см. models.distill
+# --------------------------------------------------------------------------- #
+
+@dataclass(kw_only=True)
+class SASRecDistillModelConfig(SASRecTextModelConfig):
+    variant:         str                    # A — реальный ответ; C — CE по p_T; D — CE по top_m p_T; E — гладкий Recall@K
+    teachers:        tuple[str, ...] = ()   # конфиги учителей частей по порядку частей (scripts/teacher_folds.py)
+    teacher_ckpt:    str = 'best.pt'
+    teacher_calib:   str | None = None      # шаблон json калибровки с {fold}: τ части — report['B']['tau']
+    user_folds:      str | None = None      # parquet user_id → fold
+    top_m:           int = 50               # D
+    k_recall:        int = 50               # E
+    e_tau0:          float = 0.05           # E: τ гладкого порога, в начале
+    e_tau1:          float = 0.005          # E: в конце
+    e_steps:         int = 10_000           # E: шагов до e_tau1
+    init_checkpoint: str | None = None      # старт с весов другой модели (E — с модели C)
+
+
+@dataclass
+class SASRecDistillConfig(TrainConfig):
+    model: SASRecDistillModelConfig
+
+
+def build_sasrec_distill(cfg: SASRecDistillConfig) -> nn.Module:
+    import json
+
+    import pandas as pd
+    import torch
+
+    from models.distill import SASRecDistill
+
+    m = cfg.model
+    teachers, fold_of_row = [], None
+    if m.variant != 'A':
+        for f, path in enumerate(m.teachers):
+            spec, tcfg = load_model_config(Path(path))
+            t = spec.build(tcfg)
+            ck = {}
+            if m.teacher_ckpt != 'random':                                   # random — только проверка кода
+                ck = torch.load(Path(tcfg.output.dir) / tcfg.output.run_name / m.teacher_ckpt, map_location='cpu')
+                t.load_state_dict(ck['model_state'])
+            tau = json.loads(Path(m.teacher_calib.format(fold=f)).read_text(encoding='utf-8'))['B']['tau']
+            teachers.append((t, float(tau)))
+            print(f'Учитель части {f}: {tcfg.output.run_name}, эпоха {ck.get("epoch", "?")}, τ = {tau:.3f}')
+        folds = pd.read_parquet(m.user_folds).set_index('user_id')['fold']
+        uid = pd.read_pickle(Path(cfg.data.data_dir) / 'train_data.df')['user_id'].astype(str)
+        fold_of_row = torch.as_tensor(uid.map(folds).to_numpy().copy(), dtype=torch.long)
+        if (fold_of_row < 0).any():
+            raise ValueError('у части строк обучающих данных нет части кросс-фиттинга')
+    items = _cosmos_items(cfg)
+    model = SASRecDistill(
+        variant=m.variant, teachers=teachers, fold_of_row=fold_of_row, top_m=m.top_m, k_recall=m.k_recall,
+        e_tau0=m.e_tau0, e_tau1=m.e_tau1, e_steps=m.e_steps,
+        n_items=cfg.data.n_items, padding_idx=cfg.data.padding_idx, d_model=items.d_emb, n_heads=m.n_heads,
+        n_layers=m.n_layers, d_ff=m.d_ff, dropout=m.dropout, max_seq_len=cfg.data.max_seq_len, tie_weights=True,
+        loss=m.loss, neg_ratio=m.neg_ratio, temperature=m.temperature, loss_metric=m.loss_metric,
+        retrieval_metric=m.retrieval_metric, train_prefixes=m.train_prefixes, items=items,
+        loss_items=_loss_items(cfg),
+    )
+    if m.init_checkpoint:
+        ck = torch.load(m.init_checkpoint, map_location='cpu')
+        missing, unexpected = model.load_state_dict(ck['model_state'], strict=False)
+        print(f'Старт с {m.init_checkpoint} (эпоха {ck.get("epoch", "?")}); не найдено {missing}, лишние {unexpected}')
+        model.step.zero_()
+    return model
+
+
+# --------------------------------------------------------------------------- #
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -615,6 +685,7 @@ MODELS: dict[str, ModelSpec] = {
     'sasrec_alphafuse':   ModelSpec(SASRecAlphaFuseConfig,   build_sasrec_alphafuse),
     'sasrec_text':        ModelSpec(SASRecTextConfig,        build_sasrec_text),
     'sasrec_delta':       ModelSpec(SASRecDeltaConfig,       build_sasrec_delta),
+    'sasrec_distill':     ModelSpec(SASRecDistillConfig,     build_sasrec_distill),
     'dreamrec':           ModelSpec(DreamRecConfig,          build_dreamrec),
     'dreamrec_text':      ModelSpec(DreamRecTextConfig,      build_dreamrec_text),
     'dreamrec_fm_text':   ModelSpec(DreamRecFMTextConfig,    build_dreamrec_fm_text),

@@ -492,9 +492,10 @@ def fit(
         epoch_loss = 0.0
         for batch in train_loader:
             history, mask, target = (batch[k].to(device) for k in ('history', 'mask', 'target'))
+            extra = {'rows': batch['row'].to(device)} if getattr(model, 'wants_rows', False) else {}
             optimizer.zero_grad()
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                loss = model.compute_loss(history, target, mask)
+                loss = model.compute_loss(history, target, mask, **extra)
             loss.backward()
             nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
             optimizer.step()

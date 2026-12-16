@@ -1,0 +1,62 @@
+seed: 42
+model_type: sasrec_distill   # ученик: текстовый SASRec на целях учителя (scripts/student_configs.py)
+
+data:
+  data_dir: ./data/processed/books_truth_student   # train — всё до отсечки; val — val-select со всеми ответами
+  padding_idx: 55926
+  n_items: 55926
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 49
+
+model:
+  items:
+    source: text
+    emb_path: ./data/processed/books/qwen3-embedding-0.6b_text.pickle
+    preprocess:              # S_1024: центрирование + нормировка строк (как в опытах с истинами)
+      center: true
+      pca: null
+      scale_std: none
+      l2_normalize: true
+  n_heads: 2
+  n_layers: 2
+  d_ff: 1024
+  dropout: 0.1
+  loss: ce
+  neg_ratio: 64
+  temperature: 1             # начальный множитель скора 1 (‖h‖ ≈ √1024 после LayerNorm → логиты до ±32); обучается
+  loss_metric: dot           # ⟨h, e⟩, h без нормировки — норма под пользователя
+  retrieval_metric: dot
+  train_prefixes: true
+  target_window: 1
+  train_items_only: true     # softmax лосса — по тёплым; выдача — по всему каталогу
+  variant: A
+  teachers: [./configs/books_truth/teacher_fold0_d256_b2_do0.3_s42.yaml, ./configs/books_truth/teacher_fold1_d256_b2_do0.3_s42.yaml, ./configs/books_truth/teacher_fold2_d256_b2_do0.3_s42.yaml, ./configs/books_truth/teacher_fold3_d256_b2_do0.3_s42.yaml, ./configs/books_truth/teacher_fold4_d256_b2_do0.3_s42.yaml]
+  teacher_ckpt: best.pt
+  teacher_calib: ./checkpoints/books_truth/teacher_fold{fold}_p.json
+  user_folds: ./data/processed/books_truth/user_folds.parquet
+  top_m: 50
+  k_recall: 50
+  e_tau0: 0.05
+  e_tau1: 0.005
+  e_steps: 10000
+  init_checkpoint: null
+
+optimizer:
+  name: adam
+  lr: 0.0001
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 50
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 1
+  top_k: [20, 50]
+  select_metric: NDCG@20
+  exclude_seen: false
+
+output:
+  dir: ./checkpoints/books_truth
+  run_name: student_A_b2_do0.1_lr0.0001_s42
