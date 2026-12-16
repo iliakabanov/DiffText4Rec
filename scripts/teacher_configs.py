@@ -10,6 +10,7 @@
 
     python scripts/teacher_configs.py                       # 10 конфигураций поиска + команды запуска
     python scripts/teacher_configs.py --seeds-for teacher_d128_b2_do0.3_s42 --seeds 43 44
+    python scripts/teacher_configs.py --seeds-for teacher_d256_b2_do0.3_s42 --folds 5 --epochs 20   # кросс-фиттинг
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ seed: {seed}
 model_type: sasrec    # учитель: SASRec с обучаемыми ID на тёплом каталоге (scripts/teacher_configs.py)
 
 data:
-  data_dir: ./data/processed/books_truth   # scripts/truth_split.py: train как books_temporal, val = val-select (тёплые ответы)
+  data_dir: ./data/processed/{data_dir}   # scripts/truth_split.py / teacher_folds.py: val = val-select (тёплые ответы)
   padding_idx: 55926
   n_items: 55926
   batch_size: 256
@@ -77,10 +78,11 @@ def run_name(d_model: int, n_layers: int, dropout: float, seed: int) -> str:
     return f'teacher_d{d_model}_b{n_layers}_do{dropout}_s{seed}'
 
 
-def write(params: dict, seed: int, epochs: int) -> str:
-    name = run_name(**params, seed=seed)
+def write(params: dict, seed: int, epochs: int, fold: int | None = None) -> str:
+    name = run_name(**params, seed=seed) if fold is None else run_name(**params, seed=seed).replace('teacher_', f'teacher_fold{fold}_')
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f'{name}.yaml').write_text(TEMPLATE.format(**params, seed=seed, epochs=epochs, run_name=name), encoding='utf-8')
+    (OUT / f'{name}.yaml').write_text(TEMPLATE.format(**params, seed=seed, epochs=epochs, run_name=name,
+                                                              data_dir='books_truth' if fold is None else f'books_truth_fold{fold}'), encoding='utf-8')
     return name
 
 
@@ -92,9 +94,14 @@ def main() -> None:
     ap.add_argument('--epochs', type=int, default=50)
     ap.add_argument('--seeds-for', help='run_name лучшей конфигурации поиска')
     ap.add_argument('--seeds', type=int, nargs='+', default=[43, 44])
+    ap.add_argument('--folds', type=int, default=0, help='учителя частей кросс-фиттинга (scripts/teacher_folds.py) для --seeds-for')
     args = ap.parse_args()
 
-    if args.seeds_for:
+    if args.seeds_for and args.folds:
+        p = args.seeds_for.removeprefix('teacher_').split('_')
+        params = {'d_model': int(p[0][1:]), 'n_layers': int(p[1][1:]), 'dropout': float(p[2][2:])}
+        names = [write(params, int(p[3][1:]), args.epochs, fold=f) for f in range(args.folds)]
+    elif args.seeds_for:
         p = args.seeds_for.removeprefix('teacher_').split('_')
         params = {'d_model': int(p[0][1:]), 'n_layers': int(p[1][1:]), 'dropout': float(p[2][2:])}
         names = [write(params, s, args.epochs) for s in args.seeds]

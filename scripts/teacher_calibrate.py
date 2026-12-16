@@ -97,7 +97,9 @@ def main() -> None:
     ap.add_argument('--ckpt', default='best.pt', help='чекпойнт; random — только проверка кода')
     ap.add_argument('--text-sasrec', default='configs/books_temporal/sasrec_text_std_cosine.yaml:latest.pt')
     ap.add_argument('--limit', type=int, default=0, help='только первые N пользователей val-select и val-calib (проверка кода)')
-    ap.add_argument('--users', type=int, default=5000, help='логиты для первых N пользователей test')
+    ap.add_argument('--users', type=int, default=5000, help='логиты для первых N пользователей test; 0 — без них')
+    ap.add_argument('--data', type=Path, default=DATA,
+                    help='папка с val_data.df / calib_data.df / train_data.df / warm_items.npy (часть: books_truth_fold<f>)')
     ap.add_argument('--bs', type=int, default=256)
     ap.add_argument('--out', type=Path, default=ROOT / 'checkpoints/books_truth/teacher_p.npz')
     args = ap.parse_args()
@@ -107,12 +109,13 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    warm = torch.as_tensor(np.load(DATA / 'warm_items.npy'), device=dev)
+    data = args.data if args.data.is_absolute() else ROOT / args.data
+    warm = torch.as_tensor(np.load(data / 'warm_items.npy'), device=dev)
     W = int(warm.sum())
     pos = torch.full((warm.shape[0],), -1, dtype=torch.long, device=dev)
     pos[warm] = torch.arange(W, device=dev)
-    A = pd.read_pickle(DATA / 'val_data.df')
-    B = pd.read_pickle(DATA / 'calib_data.df')
+    A = pd.read_pickle(data / 'val_data.df')
+    B = pd.read_pickle(data / 'calib_data.df')
     rows_test = np.load(DATA / 'test_rows.npy')[:args.users]                  # первые N test в фиксированном порядке
     E = pd.read_pickle(ROOT / 'data/processed/books_temporal/val_data.df').iloc[rows_test].copy()
     E['val_row'] = rows_test
@@ -126,7 +129,7 @@ def main() -> None:
     report = {'runs': args.runs, 'ckpt': args.ckpt, 'warm_items': W}
 
     # ---------------- A: качество ----------------
-    train = pd.read_pickle(DATA / 'train_data.df')
+    train = pd.read_pickle(data / 'train_data.df')
     cnt = np.zeros(warm.shape[0])
     for seq, n in zip(train['seq'], train['len_seq']):
         np.add.at(cnt, np.asarray(seq, dtype=np.int64)[-n:], 1)
@@ -134,11 +137,16 @@ def main() -> None:
     g = torch.Generator(device='cpu').manual_seed(0)
     pop = torch.as_tensor(cnt, dtype=torch.float32, device=dev)[ens.warm_ids]
     pop = pop + torch.rand(W, generator=g).to(dev) * 1e-3                       # ничьи — случайно, не по номеру
-    cfg_t, _, ck_t = args.text_sasrec.partition(':')
-    tm, tcfg, tep = load_model(cfg_t, ck_t or 'latest.pt', dev)
-    print(f'Текстовый SASRec: {tcfg.output.run_name}, эпоха {tep}', flush=True)
-    res = {k: [] for k in ['ансамбль', *[f'модель {i}' for i in range(len(ens.models))], 'популярность', 'текстовый SASRec']}
-    tb = batches(A, tcfg.data.max_seq_len, tcfg.data.padding_idx, args.bs, None, dev)
+    names = ['ансамбль', *[f'модель {i}' for i in range(len(ens.models))], 'популярность']
+    if args.text_sasrec and args.text_sasrec != 'none':
+        cfg_t, _, ck_t = args.text_sasrec.partition(':')
+        tm, tcfg, tep = load_model(cfg_t, ck_t or 'latest.pt', dev)
+        print(f'Текстовый SASRec: {tcfg.output.run_name}, эпоха {tep}', flush=True)
+        names.append('текстовый SASRec')
+        tb = batches(A, tcfg.data.max_seq_len, tcfg.data.padding_idx, args.bs, None, dev)
+    else:
+        tb = iter(lambda: None, 1)                                                 # бесконечный поток None
+    res = {k: [] for k in names}
     with torch.no_grad():
         for b, bt in zip(batches(A, ens.seq_len, ens.pad, args.bs, 'targets', dev), tb):
             tw = to_warm(b['targets'], pos)
@@ -148,6 +156,8 @@ def main() -> None:
             for i, z in enumerate(each):
                 res[f'модель {i}'].append((metrics(z, tw), n))
             res['популярность'].append((metrics(pop.expand(n, -1), tw), n))
+            if bt is None:
+                continue
             h = tm(bt['history'], bt['mask'])
             tab = tm._item_table()
             s = F.normalize(h, dim=-1) @ F.normalize(tab, dim=-1).T if tcfg.model.retrieval_metric == 'cosine' else h @ tab.T
@@ -242,6 +252,11 @@ def main() -> None:
     print(rel.round(4).to_string(index=False))
 
     # ---------------- test: p_T ----------------
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    if not args.users:                                                           # часть кросс-фиттинга: только τ и отчёт
+        args.out.with_suffix('.json').write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+        print(f'→ {args.out.with_suffix(".json")}')
+        return
     logits, rows = [], []
     with torch.no_grad():
         for b in batches(E, ens.seq_len, ens.pad, args.bs, 'targets_warm', dev):
