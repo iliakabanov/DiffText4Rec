@@ -97,7 +97,7 @@ output:
   run_name: {run_name}
 """
 TEACHERS = ', '.join(f'./configs/books_truth/teacher_fold{f}_d256_b2_do0.3_s42.yaml' for f in range(FOLDS))
-DEFAULTS = dict(top_m=50, e_tau1=0.005, e_steps=10_000, init='null', epochs=50)
+DEFAULTS = dict(top_m=50, e_tau1=0.005, e_steps=5_000, init='null', epochs=20)   # E: τ доходит до e_tau1 за ~17 эпох
 
 
 def make_data() -> None:
@@ -153,7 +153,7 @@ def main() -> None:
     ap.add_argument('--seeds-for')
     ap.add_argument('--seeds', type=int, nargs='+', default=[43, 44])
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--epochs', type=int, default=50)
+    ap.add_argument('--epochs', type=int, default=20, help='у A плато NDCG@20 с ~17-й эпохи при lr 1e-4')
     args = ap.parse_args()
     make_data()
     DEFAULTS['epochs'] = args.epochs
