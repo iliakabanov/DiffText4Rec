@@ -9,7 +9,7 @@
 Режимы:
   --search                      — поиск архитектуры на A: n_layers × dropout × lr (8 конфигураций, один сид);
   --loss <лучший A run_name>    — по 2 настройки лосса на C, D, E с той же архитектурой (одинаковый бюджет):
-                                  C: lr × {1, 1/3}; D: top_m {50, 200}; E: e_tau1 {0.1, 0.3} (в std косинусов), lr 1e-4,
+                                  C: lr × {1, 1/3}; D: top_m {50, 200}; E: e_tau1 {0.1, 0.3} (в std косинусов), якорь D (e_lambda 10), lr 1e-4,
                                   со стартом с готовой модели (--init; брали лучшую D);
   --seeds-for <run_name>        — та же конфигурация с сидами --seeds.
 
@@ -76,6 +76,7 @@ model:
   e_tau0: {e_tau0}            # E: τ порога в стандартных отклонениях косинусов, в начале
   e_tau1: {e_tau1}
   e_steps: {e_steps}
+  e_lambda: {e_lambda}          # E: лосс = лосс D + e_lambda · гладкий Recall (якорь)
   init_checkpoint: {init}
 
 optimizer:
@@ -98,7 +99,7 @@ output:
   run_name: {run_name}
 """
 TEACHERS = ', '.join(f'./configs/books_truth/teacher_fold{f}_d256_b2_do0.3_s42.yaml' for f in range(FOLDS))
-DEFAULTS = dict(top_m=50, e_tau0=1.0, e_tau1=0.1, e_steps=5_000, init='null', epochs=20)   # E: τ доходит до e_tau1 за ~17 эпох
+DEFAULTS = dict(top_m=50, e_tau0=1.0, e_tau1=0.1, e_steps=5_000, e_lambda=10.0, init='null', epochs=20)   # E: τ доходит до e_tau1 за ~17 эпох
 
 
 def make_data() -> None:
@@ -118,7 +119,7 @@ def make_data() -> None:
 
 
 def name(p: dict) -> str:
-    extra = {'C': f'_lr{p["lr"]:g}', 'D': f'_m{p["top_m"]}', 'E': f'_t{p["e_tau1"]:g}'}.get(p['variant'], '')
+    extra = {'C': f'_lr{p["lr"]:g}', 'D': f'_m{p["top_m"]}', 'E': f'_t{p["e_tau1"]:g}_l{p["e_lambda"]:g}'}.get(p['variant'], '')
     return f'student_{p["variant"]}_b{p["n_layers"]}_do{p["dropout"]}_lr{p["base_lr"]:g}{extra}_s{p["seed"]}' \
         if p['variant'] != 'A' else f'student_A_b{p["n_layers"]}_do{p["dropout"]}_lr{p["lr"]:g}_s{p["seed"]}'
 
@@ -137,10 +138,10 @@ def write(p: dict) -> str:
 
 
 def parse(run: str) -> dict:
-    m = re.match(r'student_(\w)_b(\d+)_do([\d.]+)_lr([\d.e-]+)(?:_(lr|m|t)([\d.e-]+))?_s(\d+)$', run)
+    m = re.match(r'student_(\w)_b(\d+)_do([\d.]+)_lr([\d.e-]+)(?:_(lr|m|t)([\d.e-]+))?(?:_l([\d.]+))?_s(\d+)$', run)
     if not m:
         raise ValueError(f'не разобрать имя {run}')
-    v, b, do, lr, k, val, s = m.groups()
+    v, b, do, lr, k, val, lam, s = m.groups()
     p = {'variant': v, 'n_layers': int(b), 'dropout': float(do), 'lr': float(lr), 'base_lr': float(lr), 'seed': int(s)}
     if k == 'lr':
         p['lr'] = float(val)
@@ -148,6 +149,8 @@ def parse(run: str) -> dict:
         p['top_m'] = int(val)
     elif k == 't':
         p['e_tau1'] = float(val)
+    if lam:
+        p['e_lambda'] = float(lam)
     return p
 
 

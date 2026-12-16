@@ -40,6 +40,7 @@ model:
   e_tau0: 1.0            # E: τ порога в стандартных отклонениях косинусов, в начале
   e_tau1: 0.1
   e_steps: 5000
+  e_lambda: 10.0          # E: лосс = лосс D + e_lambda · гладкий Recall (якорь)
   init_checkpoint: null
 
 optimizer:

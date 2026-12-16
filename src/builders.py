@@ -619,6 +619,7 @@ class SASRecDistillModelConfig(SASRecTextModelConfig):
     e_tau0:          float = 1.0            # E: τ гладкого порога в стандартных отклонениях косинусов, в начале
     e_tau1:          float = 0.1            # E: в конце
     e_steps:         int = 10_000           # E: шагов до e_tau1
+    e_lambda:        float = 10.0           # E: лосс = лосс D + e_lambda · гладкий Recall
     init_checkpoint: str | None = None      # старт с весов другой модели (E — с модели C)
 
 
@@ -656,7 +657,7 @@ def build_sasrec_distill(cfg: SASRecDistillConfig) -> nn.Module:
     items = _cosmos_items(cfg)
     model = SASRecDistill(
         variant=m.variant, teachers=teachers, fold_of_row=fold_of_row, top_m=m.top_m, k_recall=m.k_recall,
-        e_tau0=m.e_tau0, e_tau1=m.e_tau1, e_steps=m.e_steps,
+        e_tau0=m.e_tau0, e_tau1=m.e_tau1, e_steps=m.e_steps, e_lambda=m.e_lambda,
         n_items=cfg.data.n_items, padding_idx=cfg.data.padding_idx, d_model=items.d_emb, n_heads=m.n_heads,
         n_layers=m.n_layers, d_ff=m.d_ff, dropout=m.dropout, max_seq_len=cfg.data.max_seq_len, tie_weights=True,
         loss=m.loss, neg_ratio=m.neg_ratio, temperature=m.temperature, loss_metric=m.loss_metric,
