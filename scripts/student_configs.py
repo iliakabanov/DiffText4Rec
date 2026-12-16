@@ -9,7 +9,8 @@
 Режимы:
   --search                      — поиск архитектуры на A: n_layers × dropout × lr (8 конфигураций, один сид);
   --loss <лучший A run_name>    — по 2 настройки лосса на C, D, E с той же архитектурой (одинаковый бюджет):
-                                  C: lr × {1, 1/3}; D: top_m {50, 200}; E: e_tau1 {0.005, 0.02} со стартом с C (--init);
+                                  C: lr × {1, 1/3}; D: top_m {50, 200}; E: e_tau1 {0.1, 0.3} (в std косинусов), lr 1e-4,
+                                  со стартом с готовой модели (--init; брали лучшую D);
   --seeds-for <run_name>        — та же конфигурация с сидами --seeds.
 
     python scripts/student_configs.py --search
@@ -72,7 +73,7 @@ model:
   user_folds: ./data/processed/books_truth/user_folds.parquet
   top_m: {top_m}
   k_recall: 50
-  e_tau0: 0.05
+  e_tau0: {e_tau0}            # E: τ порога в стандартных отклонениях косинусов, в начале
   e_tau1: {e_tau1}
   e_steps: {e_steps}
   init_checkpoint: {init}
@@ -97,7 +98,7 @@ output:
   run_name: {run_name}
 """
 TEACHERS = ', '.join(f'./configs/books_truth/teacher_fold{f}_d256_b2_do0.3_s42.yaml' for f in range(FOLDS))
-DEFAULTS = dict(top_m=50, e_tau1=0.005, e_steps=5_000, init='null', epochs=20)   # E: τ доходит до e_tau1 за ~17 эпох
+DEFAULTS = dict(top_m=50, e_tau0=1.0, e_tau1=0.1, e_steps=5_000, init='null', epochs=20)   # E: τ доходит до e_tau1 за ~17 эпох
 
 
 def make_data() -> None:
@@ -122,8 +123,13 @@ def name(p: dict) -> str:
         if p['variant'] != 'A' else f'student_A_b{p["n_layers"]}_do{p["dropout"]}_lr{p["lr"]:g}_s{p["seed"]}'
 
 
+E_LR = 1e-4   # E дообучается с готовой D: гладкая цель даёт редкий шумный градиент, полный шаг Adam при 3e-4 — по шуму
+
+
 def write(p: dict) -> str:
     p = {**DEFAULTS, 'base_lr': p.get('lr'), **p}
+    if p['variant'] == 'E':
+        p['lr'] = E_LR
     run = name(p)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f'{run}.yaml').write_text(TEMPLATE.format(**p, teachers=TEACHERS, run_name=run), encoding='utf-8')
@@ -168,7 +174,7 @@ def main() -> None:
         runs += [write({**arch, 'variant': 'D', 'top_m': m, 'seed': args.seed}) for m in (50, 200)]
         if args.init:
             runs += [write({**arch, 'variant': 'E', 'e_tau1': t, 'init': args.init, 'seed': args.seed})
-                     for t in (0.005, 0.02)]
+                     for t in (0.1, 0.3)]
         else:
             print('E не создан: нужен --init с чекпойнтом лучшей модели C')
     else:

@@ -616,8 +616,8 @@ class SASRecDistillModelConfig(SASRecTextModelConfig):
     user_folds:      str | None = None      # parquet user_id → fold
     top_m:           int = 50               # D
     k_recall:        int = 50               # E
-    e_tau0:          float = 0.05           # E: τ гладкого порога, в начале
-    e_tau1:          float = 0.005          # E: в конце
+    e_tau0:          float = 1.0            # E: τ гладкого порога в стандартных отклонениях косинусов, в начале
+    e_tau1:          float = 0.1            # E: в конце
     e_steps:         int = 10_000           # E: шагов до e_tau1
     init_checkpoint: str | None = None      # старт с весов другой модели (E — с модели C)
 

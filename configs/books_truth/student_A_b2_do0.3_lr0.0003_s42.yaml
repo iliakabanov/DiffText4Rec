@@ -39,7 +39,7 @@ model:
   k_recall: 50
   e_tau0: 0.05
   e_tau1: 0.005
-  e_steps: 10000
+  e_steps: 5000
   init_checkpoint: null
 
 optimizer:
@@ -47,7 +47,7 @@ optimizer:
   lr: 0.0003
   weight_decay: 0
   grad_clip: 1.0
-  num_epochs: 50
+  num_epochs: 20
   warmup_epochs: 1
   ema_decay: null
 
