@@ -14,6 +14,8 @@
     «шаг из нуля»   — x = 0, один вызов денойзера на самом шумном шаге t = T − 1 (τ = 1/T), его x̂_0 → 50 ближайших
                       по каждой из --metrics;
     «шаг из шума»   — то же из x ~ N(0, I) (стартовый шум сэмплинга); по умолчанию не считается.
+  У DiffuRec (models/diffurec.py) «шаг из нуля» — его режим one_step_zero; «шага из шума» нет; ещё «без шума» —
+  режим no_noise (x_T = 0, цепочка из средних без шума), только по --modes.
 Выдача по частотам (--freq ПОДПИСЬ=npz[:округление]) — 50 книг с наибольшим счётчиком из готовой оценки распределения
 scripts/books_diffusion_p.py (M сэмплов на пользователя, округление к ближайшей книге), только у пользователей npz.
 Бейзлайны (--baselines): популярность — число взаимодействий книги до отсечки; соседи — 50 ближайших пользователей val
@@ -77,6 +79,17 @@ def one_step(model, history: torch.LongTensor, mask: torch.FloatTensor, noise: b
         torch.zeros(int(ctx.rows.sum()), model.denoiser.d, device=history.device)
     tau = model.process.tau(torch.full((x.shape[0],), model.process.T - 1, device=history.device))
     return model.denoiser.guided(x, ctx, tau, 0.0)
+
+
+@torch.no_grad()
+def diffurec_mode(model, history: torch.LongTensor, mode: str) -> torch.Tensor:
+    """DiffuRec (models/diffurec.py): x_0 в режиме reverse_p_sample оригинала — one_step_zero (x = 0, один вызов на
+    t = T − 1) или no_noise (x_T = 0, цепочка из средних без шума). (B, d)."""
+    old, model.sampling_mode = model.sampling_mode, mode
+    try:
+        return model._reverse(history)
+    finally:
+        model.sampling_mode = old
 
 
 def metrics(top: torch.Tensor, targets: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -226,10 +239,20 @@ def main() -> None:
                             tops[f'10 сэмплов × 5 ({model.retrieval_metric})'] = \
                                 slot_rankings(x, items, model.retrieval_metric, 5, (50,), None)[50].to(dev)
                     for mode, noise in (('шаг из нуля', False), ('шаг из шума', True)):
-                        if mode in args.modes:
+                        if mode not in args.modes:
+                            continue
+                        if hasattr(model, 'sampling_mode'):                     # DiffuRec: свой режим одного шага
+                            if noise:
+                                continue                                         # шага из шума у него нет
+                            z = diffurec_mode(model, h, 'one_step_zero').float()
+                        else:
                             z = one_step(model, h, m, noise).float()
-                            for met in args.metrics:
-                                tops[f'{mode} ({met})'] = retrieve(z, items, met, 50)
+                        for met in args.metrics:
+                            tops[f'{mode} ({met})'] = retrieve(z, items, met, 50)
+                    if 'без шума' in args.modes and hasattr(model, 'sampling_mode'):
+                        z = diffurec_mode(model, h, 'no_noise').float()
+                        for met in args.metrics:
+                            tops[f'без шума ({met})'] = retrieve(z, items, met, 50)
                 for method, top in tops.items():
                     score(label, method, uid, top, tg)
         del model
