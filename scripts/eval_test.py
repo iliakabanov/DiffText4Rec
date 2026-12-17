@@ -12,9 +12,15 @@
     «1 сэмпл»       — один сэмпл DDPM (eval.num_sample_steps шагов), 50 ближайших книг по каждой из --metrics;
     «10 сэмплов × 5» — первые 5 ближайших у каждого из 10 сэмплов, без повторов (как eval при обучении; его метрика);
     «шаг из нуля»   — x = 0, один вызов денойзера на самом шумном шаге t = T − 1 (τ = 1/T), его x̂_0 → 50 ближайших
-                      по каждой из --metrics.
+                      по каждой из --metrics;
+    «шаг из шума»   — то же из x ~ N(0, I) (стартовый шум сэмплинга); по умолчанию не считается.
+Выдача по частотам (--freq ПОДПИСЬ=npz[:округление]) — 50 книг с наибольшим счётчиком из готовой оценки распределения
+scripts/books_diffusion_p.py (M сэмплов на пользователя, округление к ближайшей книге), только у пользователей npz.
+Бейзлайны (--baselines): популярность — число взаимодействий книги до отсечки; соседи — 50 ближайших пользователей val
+по истории (мешок кластеров k-means c500, TF-IDF, косинус, без самого себя), их последние 5 книг до отсечки (без
+утечки: всё до отсечки). Ничьи везде разбиваются случайно (номер товара упорядочен по популярности — была бы утечка).
 Сэмплинг — с сидом train.EVAL_SEED. Модели вида ученика (sasrec_distill) собираются без учителей.
-Разность с --ref (её первым способом) — среднее и 95 % бутстреп-интервал по пользователям.
+Разность с --ref (номер в --models; без --models — с первой строкой) — среднее и 95 % бутстреп-интервал по пользователям.
 
 Выход: checkpoints/books_truth/eval_test<N>.csv (по пользователям: модель, способ, метрики) и сводка в stdout.
 
@@ -61,11 +67,13 @@ def load(spec_str: str, dev):
 
 
 @torch.no_grad()
-def zero_step(model, history: torch.LongTensor, mask: torch.FloatTensor) -> torch.Tensor:
-    """x̂_0 денойзера из x = 0 на самом шумном шаге t = T − 1 (первый шаг сэмплинга; шаг T модель не видела): (B, d).
+def one_step(model, history: torch.LongTensor, mask: torch.FloatTensor, noise: bool = False) -> torch.Tensor:
+    """x̂_0 денойзера на самом шумном шаге t = T − 1 (первый шаг сэмплинга; шаг T модель не видела): (B, d).
+    Старт x = 0 или, при noise, x ~ N(0, I) — тот же стартовый шум, что у сэмплинга (denoiser.noise_like).
     У DDPM τ = 1 − t/T (processes.DDPM.tau), так что это τ = 1/T, а не 1 (τ = 1 — почти чистый x)."""
     ctx = model.denoiser.cached(sample_context(model.encode_history(history, mask), 1))
-    x = torch.zeros(int(ctx.rows.sum()), model.denoiser.d, device=history.device)
+    x = model.denoiser.noise_like(ctx) if noise else \
+        torch.zeros(int(ctx.rows.sum()), model.denoiser.d, device=history.device)
     tau = model.process.tau(torch.full((x.shape[0],), model.process.T - 1, device=history.device))
     return model.denoiser.guided(x, ctx, tau, 0.0)
 
@@ -88,7 +96,13 @@ def metrics(top: torch.Tensor, targets: torch.Tensor) -> dict[str, torch.Tensor]
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--models', nargs='+', required=True, help='конфиг[:чекпойнт], чекпойнт по умолчанию best.pt')
+    ap.add_argument('--models', nargs='*', default=[], help='конфиг[:чекпойнт], чекпойнт по умолчанию best.pt')
+    ap.add_argument('--freq', nargs='*', default=[],
+                    help='ПОДПИСЬ=путь.npz[:округление] — выдача по частотам из scripts/books_diffusion_p.py '
+                         '(округление по умолчанию l2); только у пользователей npz')
+    ap.add_argument('--baselines', nargs='*', default=[], choices=['pop', 'knn'],
+                    help='pop — популярность до отсечки; knn — 50 ближайших пользователей val по истории (мешок '
+                         'кластеров k-means c500, TF-IDF), их последние 5 книг до отсечки')
     ap.add_argument('--users', type=int, default=5000)
     ap.add_argument('--modes', nargs='+', default=['1 сэмпл', '10 сэмплов × 5', 'шаг из нуля'],
                     help='способы выдачи генеративных моделей')
@@ -109,6 +123,71 @@ def main() -> None:
     warm[torch.as_tensor(warm_items(), device=dev)] = True
 
     rows, order = [], []
+
+    def score(label: str, method: str, uid, top: torch.Tensor, tg: torch.Tensor) -> None:
+        """Метрики выдачи top (B, 50) против ответов tg (B, T) → строки по пользователям."""
+        res = {'новых в top-50, %': (~warm[top]).float().mean(1) * 100}
+        for part, t in (('все', tg), ('тёплые', torch.where((tg >= 0) & warm[tg.clamp(min=0)], tg, -1)),
+                        ('новые', torch.where((tg >= 0) & ~warm[tg.clamp(min=0)], tg, -1))):
+            res.update({f'{k} {part}': v for k, v in metrics(top, t).items()})
+        for i, u in enumerate(uid):
+            rows.append({'модель': label, 'способ': method, 'польз.': int(u), **{k: float(v[i]) for k, v in res.items()}})
+        if (label, method) not in order:
+            order.append((label, method))
+
+    gen = torch.Generator(device=dev).manual_seed(0)
+    tie = lambda shape: torch.rand(shape, generator=gen, device=dev) * 1e-3     # ничьи — случайно, не по номеру товара
+
+    if args.baselines:                                                           # бейзлайны без обучения
+        train = pd.read_pickle(ROOT / 'data/processed/books_temporal/train_data.df')
+        cnt = np.zeros(55926)
+        for seq, n in zip(train['seq'], train['len_seq']):
+            np.add.at(cnt, np.asarray(seq, dtype=np.int64)[-n:], 1)
+        np.add.at(cnt, train['next'].to_numpy(dtype=np.int64), 1)
+        pop = torch.as_tensor(cnt, dtype=torch.float32, device=dev)
+        allval = pd.read_pickle(ROOT / 'data/processed/books_temporal/val_data.df')
+        if 'knn' in args.baselines:
+            from val_ce_vs_sample_knn import history_vectors
+            Hv = torch.as_tensor(history_vectors(list(allval['seq']), np.load(ROOT / 'checkpoints/books_kmeans_c500.npy'),
+                                                 500), device=dev)
+            last5 = [np.asarray(s)[-5:] for s in allval['seq']]
+        for s, b in enumerate(batches(val, 49, 55926, args.bs, 'targets', dev)):
+            uid = users[s * args.bs: s * args.bs + len(b['history'])]
+            tg = b['targets']
+            if 'pop' in args.baselines:
+                score('популярность', 'до отсечки', uid, (pop + tie((len(uid), 55926))).topk(50, 1).indices, tg)
+            if 'knn' in args.baselines:
+                ut = torch.as_tensor(uid, device=dev)
+                sim = Hv[ut] @ Hv.T
+                sim[torch.arange(len(ut), device=dev), ut] = -2                     # без самого себя
+                nb = sim.topk(50, 1).indices.cpu().numpy()
+                sc = tie((len(uid), 55926))
+                for i, row in enumerate(nb):
+                    it = torch.as_tensor(np.concatenate([last5[j] for j in row]), device=dev)
+                    sc[i].index_add_(0, it, torch.full((len(it),), 1.0 / 50, device=dev))
+                score('соседи (до отсечки)', 'k = 50, последние 5 книг', uid, sc.topk(50, 1).indices, tg)
+
+    for spec in args.freq:                                                       # выдача по частотам из npz
+        label, _, rest = spec.partition('=')
+        head, _, tail = rest.rpartition(':')
+        known = {'l2', 'dot', 'cosine', 'l2@warm', 'dot@warm', 'cosine@warm'}
+        path, rnd = (head, tail) if head and tail in known else (rest, 'l2')    # путь может содержать «C:»
+        z = np.load(path)
+        where = {int(u): j for j, u in enumerate(z['users'])}
+        ptr, item, count = z[f'{rnd}_ptr'], z[f'{rnd}_item'], z[f'{rnd}_count']
+        print(f'{label}: частоты из {path}, пользователей {len(where):,}, M = {int(z["M"]):,}, округление {rnd}', flush=True)
+        for s, b in enumerate(batches(val, 49, 55926, args.bs, 'targets', dev)):
+            uid = users[s * args.bs: s * args.bs + len(b['history'])]
+            have = [i for i, u in enumerate(uid) if int(u) in where]
+            if not have:
+                continue
+            sc = tie((len(have), 55926))
+            for r, i in enumerate(have):
+                j = where[int(uid[i])]
+                sc[r, torch.as_tensor(item[ptr[j]:ptr[j + 1]].astype(np.int64), device=dev)] += \
+                    torch.as_tensor(count[ptr[j]:ptr[j + 1]].astype(np.float32), device=dev)
+            score(label, f'частоты M = {int(z["M"]):,} ({rnd})', uid[have], sc.topk(50, 1).indices, b['targets'][have])
+
     for spec_str in args.models:
         model, cfg, label = load(spec_str, dev)
         generative = hasattr(model, 'sample_many')
@@ -131,20 +210,13 @@ def main() -> None:
                         if '10 сэмплов × 5' in args.modes:
                             tops[f'10 сэмплов × 5 ({model.retrieval_metric})'] = \
                                 slot_rankings(x, items, model.retrieval_metric, 5, (50,), None)[50].to(dev)
-                    if 'шаг из нуля' in args.modes:
-                        z = zero_step(model, h, m).float()
-                        for met in args.metrics:
-                            tops[f'шаг из нуля ({met})'] = retrieve(z, items, met, 50)
+                    for mode, noise in (('шаг из нуля', False), ('шаг из шума', True)):
+                        if mode in args.modes:
+                            z = one_step(model, h, m, noise).float()
+                            for met in args.metrics:
+                                tops[f'{mode} ({met})'] = retrieve(z, items, met, 50)
                 for method, top in tops.items():
-                    res = {'новых в top-50, %': (~warm[top]).float().mean(1) * 100}
-                    for part, t in (('все', tg), ('тёплые', torch.where((tg >= 0) & warm[tg.clamp(min=0)], tg, -1)),
-                                    ('новые', torch.where((tg >= 0) & ~warm[tg.clamp(min=0)], tg, -1))):
-                        res.update({f'{k} {part}': v for k, v in metrics(top, t).items()})
-                    for i, u in enumerate(uid):
-                        rows.append({'модель': label, 'способ': method, 'польз.': int(u),
-                                     **{k: float(v[i]) for k, v in res.items()}})
-                    if (label, method) not in order:
-                        order.append((label, method))
+                    score(label, method, uid, top, tg)
         del model
         torch.cuda.empty_cache()
 
@@ -161,7 +233,7 @@ def main() -> None:
     print(f'\n=== test, первые {len(users):,} пользователей: средние по пользователям')
     print(tab.round(4).to_string())
 
-    ref = order[0] if args.ref == 0 else next(o for o in order if o[0].startswith(load_label(args.models[args.ref])))
+    ref = next(o for o in order if o[0].startswith(load_label(args.models[args.ref]))) if args.models else order[0]
     pu = df.set_index(['модель', 'способ', 'польз.'])
     rng = np.random.default_rng(0)
     res = []
