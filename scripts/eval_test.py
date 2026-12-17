@@ -67,11 +67,12 @@ def load(spec_str: str, dev):
 
 
 @torch.no_grad()
-def one_step(model, history: torch.LongTensor, mask: torch.FloatTensor, noise: bool = False) -> torch.Tensor:
-    """x̂_0 денойзера на самом шумном шаге t = T − 1 (первый шаг сэмплинга; шаг T модель не видела): (B, d).
-    Старт x = 0 или, при noise, x ~ N(0, I) — тот же стартовый шум, что у сэмплинга (denoiser.noise_like).
-    У DDPM τ = 1 − t/T (processes.DDPM.tau), так что это τ = 1/T, а не 1 (τ = 1 — почти чистый x)."""
-    ctx = model.denoiser.cached(sample_context(model.encode_history(history, mask), 1))
+def one_step(model, history: torch.LongTensor, mask: torch.FloatTensor, noise: bool = False,
+             n: int = 1) -> torch.Tensor:
+    """x̂_0 денойзера на самом шумном шаге t = T − 1 (первый шаг сэмплинга; шаг T модель не видела): (B · n, d),
+    строки b·n … b·n + n − 1 — пользователя b. Старт x = 0 или, при noise, x ~ N(0, I) — тот же стартовый шум, что
+    у сэмплинга (denoiser.noise_like). У DDPM τ = 1 − t/T (processes.DDPM.tau), так что это τ = 1/T, а не 1."""
+    ctx = model.denoiser.cached(sample_context(model.encode_history(history, mask), n))
     x = model.denoiser.noise_like(ctx) if noise else \
         torch.zeros(int(ctx.rows.sum()), model.denoiser.d, device=history.device)
     tau = model.process.tau(torch.full((x.shape[0],), model.process.T - 1, device=history.device))

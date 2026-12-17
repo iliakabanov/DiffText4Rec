@@ -18,7 +18,10 @@
    (ничьи случайно) → Recall@1/5/10 кластеров. Способы: история (доля книг), популярность, равномерно, SASRec softmax
    при τ = 1 (своя температура обучения) и при τ*, подобранном по правдоподобию ответов на val-calib (не test),
    COSMOS — частоты из --freq (books_diffusion_p.py, округление l2) и доля своих --samples сэмплов.
-3. Форма сэмпла: cos с ближайшей книгой у сэмплов COSMOS и шага из нуля против cos книги с ближайшей другой книгой.
+   COSMOS «шаг из шума» (x ~ N(0, I), один вызов денойзера при t = T − 1): --onestep-M сэмплов на пользователя →
+   частоты (п. 2; сохраняются в npz для eval_test.py --freq), первые --samples из них — точки п. 1.
+3. Форма сэмпла: cos с ближайшей книгой у сэмплов COSMOS (цепочка, шаг из шума) и шага из нуля против cos книги
+   с ближайшей другой книгой.
 
     python scripts/interest_hits.py --sasrec configs/books_temporal/sasrec_text_s1024_dot.yaml:best.pt \\
         --cosmos configs/books_temporal/cosmos_text_s1024_mse.yaml:best.pt \\
@@ -82,6 +85,10 @@ def main() -> None:
     ap.add_argument('--cosmos', help='конфиг[:чекпойнт] COSMOS')
     ap.add_argument('--freq', type=Path, help='npz частот COSMOS (scripts/books_diffusion_p.py), округление l2')
     ap.add_argument('--samples', type=int, default=10, help='сэмплов COSMOS на пользователя')
+    ap.add_argument('--onestep-M', type=int, default=1000,
+                    help='сэмплов «шаг из шума» на пользователя для частот (0 — не считать); первые --samples из них '
+                         'идут в п. 1; частоты сохраняются в npz формата books_diffusion_p.py')
+    ap.add_argument('--chunk', type=int, default=50, help='сэмплов «шаг из шума» на пользователя за один вызов')
     ap.add_argument('--levels', type=int, nargs='+', default=[50, 200, 500])
     ap.add_argument('--users', type=int, default=5000)
     ap.add_argument('--calib-users', type=int, default=3000)
@@ -165,7 +172,8 @@ def main() -> None:
         P = float(pc.sum())
         return P, float((pc * book_ranks(k, c, A)).sum() / P) if P > 0 else float('nan')
 
-    rows1, rows2, cos_samples, cos_zero = [], [], [], []
+    rows1, rows2, cos_samples, cos_zero, cos_noise = [], [], [], [], []
+    one_users, one_items, one_counts = [], [], []
     gen = torch.Generator(device=dev).manual_seed(0)
     with seeded(EVAL_SEED, dev):
         for s, b in enumerate(batches(val, L, N, args.bs, 'targets', dev)):
@@ -202,6 +210,28 @@ def main() -> None:
                 Ws = torch.zeros(B, N, device=dev)
                 Ws.index_put_((ui, nb), torch.full((len(nb),), 1.0 / args.samples, device=dev), accumulate=True)
                 dist[f'COSMOS: доля {args.samples} сэмплов'] = Ws
+                if args.onestep_M:                                                 # шаг из шума: M сэмплов
+                    Mo = args.onestep_M
+                    Co = torch.zeros(B, N, device=dev)
+                    for s0 in range(0, Mo, args.chunk):
+                        n = min(args.chunk, Mo - s0)
+                        Y = F.normalize(one_step(cosmos, h, m, True, n).float(), dim=1)   # (B · n, d) по польз.
+                        nby, cy = nearest(S, Y)
+                        uy = ar.repeat_interleave(n)
+                        Co.index_put_((uy, nby), torch.ones(len(nby), device=dev), accumulate=True)
+                        if s0 == 0:                                                # первые --samples → п. 1 и 3
+                            assert n >= args.samples
+                            keep = (torch.arange(len(Y), device=dev) % n) < args.samples
+                            pts[f'COSMOS: шаг из шума (×{args.samples})'] = (
+                                Y[keep], uy[keep], torch.full((int(keep.sum()),), 1.0 / args.samples, device=dev),
+                                nby[keep])
+                            cos_noise.append(cy[keep].cpu())
+                    dist[f'COSMOS: шаг из шума, частоты M = {Mo:,}'] = Co / Mo
+                    for i in range(B):
+                        nz = Co[i].nonzero().squeeze(1)
+                        one_items.append(nz.cpu().numpy().astype(np.int32))
+                        one_counts.append(Co[i, nz].cpu().numpy().astype(np.int32))
+                        one_users.append(int(uid[i]))
             Wh = torch.zeros(B, N, device=dev)
             Wh.index_put_((ui_h, ids_h), 1.0 / n_u[ui_h], accumulate=True)
             dist = {'история': Wh, **dist}
@@ -318,8 +348,18 @@ def main() -> None:
         q = lambda x: f'среднее {x.mean():.3f}, 10 % {x.quantile(0.1):.3f}, медиана {x.median():.3f}, 90 % {x.quantile(0.9):.3f}'
         print('\n3. Форма: cos с ближайшей книгой')
         print(f'  книга → ближайшая другая книга: {q(torch.cat(ref))}')
-        print(f'  сэмпл COSMOS:                   {q(torch.cat(cos_samples))}')
+        print(f'  сэмпл COSMOS (цепочка):         {q(torch.cat(cos_samples))}')
+        if cos_noise:
+            print(f'  шаг из шума COSMOS:             {q(torch.cat(cos_noise))}')
         print(f'  шаг из нуля COSMOS:             {q(torch.cat(cos_zero))}')
+    if one_users:                                                                # частоты шага из шума → npz
+        path = Path(f'{out}_onestep_M{args.onestep_M}.npz')
+        ptr = np.concatenate([[0], np.cumsum([len(x) for x in one_items])])
+        np.savez(path, users=np.asarray(one_users), M=args.onestep_M, l2_ptr=ptr,
+                 l2_item=np.concatenate(one_items), l2_count=np.concatenate(one_counts))
+        sizes = np.diff(ptr)
+        print(f'\nЧастоты шага из шума: разных книг на пользователя {sizes.mean():.1f} (медиана {np.median(sizes):.0f}) '
+              f'из M = {args.onestep_M:,} → {path}')
     print(f'→ {out}_sample.csv, {out}_dist.csv')
 
 
