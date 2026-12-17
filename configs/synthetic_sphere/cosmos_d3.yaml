@@ -1,0 +1,59 @@
+seed: 42
+model_type: dreamrec_cosmos
+
+data:
+  data_dir: ./data/processed/synthetic_sphere_d3   # scripts/make_synthetic_sphere.py --d 3
+  padding_idx: 20000       # = item_num из data_statis.df
+  n_items: 20000
+  batch_size: 256          # с train_prefixes строк в батче ×19 (все префиксы истории)
+  num_workers: 4
+  max_seq_len: 20          # = seq_size: история — 20 книг
+
+model:
+  items:                   # та же таблица, что у sasrec_d3
+    source: text
+    emb_path: ./data/processed/synthetic_sphere_d3/item_embeddings.pickle   # S^2 радиуса √3 в ℝ^64: дисперсия координаты подпространства ≈ 1
+    preprocess:   # эмбеддинги генератора как есть
+      center: false
+      pca: null
+      scale_std: none
+
+  # энкодер истории
+  n_heads: 2
+  n_layers: 2
+  d_ff: 256
+  dropout: 0.1
+
+  # денойзер
+  n_blocks: 2
+  denoiser_heads: 4
+  mlp_mult: 4              # d = 64: скрытый слой SwiGLU 256
+  denoiser_dropout: 0.0
+
+  T: 1000
+  beta_schedule: linear
+  retrieval_metric: dot    # нормы книг равны: dot, cosine и L2 ранжируют одинаково
+  train_prefixes: true
+  target_window: 1
+  loss: mse
+
+optimizer:
+  name: adamw
+  lr: 1e-4
+  weight_decay: 0.0
+  grad_clip: 1.0
+  num_epochs: 200          # 88 шагов на эпоху
+  warmup_epochs: 0
+  ema_decay: null
+
+eval:
+  every_epochs: 20
+  top_k: [50]
+  select_metric: Recall@50   # отчитываемся по latest.pt
+  num_sample_steps: 50
+  neighbors_per_sample: 5  # @50 — 10 сэмплов, по 5 мест на сэмпл
+  exclude_seen: false      # история и ответы — сэмплы с повторами
+
+output:
+  dir: ./checkpoints/synthetic_sphere
+  run_name: cosmos_d3

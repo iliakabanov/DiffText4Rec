@@ -1,0 +1,60 @@
+seed: 42
+model_type: diffurec       # DiffuRec (Li et al., 2023), перенос из D:/Skoltech/Thesis/DiffuRec на замороженную таблицу S_1024
+
+data:
+  data_dir: ./data/processed/books_temporal   # как sasrec_text_s1024_dot и cosmos_text_s1024_mse: train до отсечки, val — все пользователи val
+  padding_idx: 55926
+  n_items: 55926
+  batch_size: 128          # строк (пользователей); примеров в шаге 128 × prefix_samples = 512 — как batch_size оригинала
+  num_workers: 4
+  max_seq_len: 49
+
+model:
+  items:
+    source: text
+    emb_path: ./data/processed/books/qwen3-embedding-0.6b_text.pickle
+    preprocess:            # S_1024 × √1024: центрирование, нормировка строк, длина 32 — как у ID-эмбеддингов оригинала
+      center: true         # (N(0, 1) по координате, норма ≈ √d) и как у cosmos_text_s1024_mse; dot = cosine = l2 по порядку
+      pca: null
+      scale_std: none
+      l2_normalize: true
+      l2_radius: 32.0
+
+  # архитектура и процесс — дефолты оригинала (main.py, MODEL_DEFAULTS['diffurec']), кроме ширины: d = 1024 вместо 128
+  n_blocks: 4
+  n_heads: 4
+  ff_mult: 4
+  dropout: 0.1
+  emb_dropout: 0.3
+  T: 32
+  noise_schedule: trunc_lin
+  lambda_uncertainty: 0.001
+  rescale_timesteps: true
+  temperature: 32.0        # логиты = ⟨x̂_0, e⟩ / 32 = ‖x̂_0‖·cos (x̂_0 после LayerNorm, ‖·‖ ≈ 32·γ) — как у SASRec S_1024
+                           #   (⟨h, e⟩ с книгами длины 1); без деления логиты ≈ 1024·cos
+  retrieval_metric: dot
+  train_prefixes: true     # каждый префикс — пример, как в оригинале: 4 случайных префикса на строку за шаг
+  prefix_samples: 4
+  sampling_mode: original  # полная обратная цепочка из шума по всем 32 шагам, выдача по ⟨x_0, e⟩
+  train_items_only: true   # softmax лосса — по тёплым книгам, как у sasrec_text_s1024_dot; выдача — по всему каталогу
+
+optimizer:
+  name: adam               # оригинал: Adam, lr 1e-3, без weight decay
+  lr: 1e-3
+  weight_decay: 0
+  grad_clip: 1.0           # в оригинале нет; при d = 1024 и lr 1e-3 — страховка
+  num_epochs: 50           # эпоха — проход по 76 тыс. пользователей по 4 префикса (≈ 0,3 млн из 1,17 млн префиксов):
+  warmup_epochs: 1         #   50 эпох ≈ 13 эпох оригинала по всем префиксам
+  ema_decay: null
+
+eval:
+  every_epochs: 2
+  top_k: [50]
+  item_groups: true        # HR@50, Recall@50 по всем ответам и Recall@50 по старым и новым книгам
+  num_sample_steps: 32     # не используется: цепочка всегда по всем T шагам
+  exclude_seen: false
+  select_metric: Recall@50
+
+output:
+  dir: ./checkpoints/books_temporal
+  run_name: diffurec_text_s1024

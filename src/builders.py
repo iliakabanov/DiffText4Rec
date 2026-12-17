@@ -26,6 +26,7 @@ from config import TextDataConfig, TrainConfig, load_config
 from data import load_item_embeddings, load_sasrec_item_embeddings, new_item_mask, shuffle_item_embeddings
 from models.components import DeltaItemEmbedding, ItemEmbedding
 from models.cosmos import DreamRecCosmos
+from models.diffurec import DiffuRec
 from models.dreamrec import DreamRec, DreamRecAlphaFuse, DreamRecFMText, DreamRecText
 from models.sasrec import SASRec, SASRecAlphaFuse
 
@@ -683,7 +684,59 @@ class ModelSpec:
     build:      Callable[[TrainConfig], nn.Module]
 
 
+# --------------------------------------------------------------------------- #
+# DiffuRec — перенос из D:/Skoltech/Thesis/DiffuRec на нашу таблицу товаров (models/diffurec.py)
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class DiffuRecModelConfig:
+    items:              CosmosItemsConfig   # как у dreamrec_cosmos; source: learned — обучаемые ID, как в оригинале
+    n_blocks:           int                 # блоков трансформера денойзера (оригинал: 4)
+    n_heads:            int                 # оригинал: 4
+    ff_mult:            int                 # скрытый слой FFN = d · ff_mult (оригинал: 4)
+    dropout:            float               # оригинал: 0.1
+    emb_dropout:        float               # dropout эмбеддингов истории (оригинал: 0.3)
+    T:                  int                 # шагов диффузии (оригинал: 32)
+    noise_schedule:     str                 # linear, cosine, sqrt, trunc_cos, trunc_lin (оригинал), pw_lin
+    lambda_uncertainty: float               # λ₀: λ ~ N(λ₀, λ₀) — вес x_t на позициях истории (оригинал: 0.001)
+    temperature:        float               # логиты CE = ⟨x̂_0, e⟩ / temperature
+    retrieval_metric:   str = 'dot'
+    rescale_timesteps:  bool = True         # t · 1000 / T в эмбеддинг времени (оригинал: true)
+    train_prefixes:     bool = True         # каждый префикс — пример (оригинал), prefix_samples штук на строку
+    prefix_samples:     int = 4
+    sampling_mode:      str = 'original'    # original | one_step_zero | no_noise
+    train_items_only:   bool = False        # true — в softmax CE только товары из train
+
+
+@dataclass
+class DiffuRecConfig(TrainConfig):
+    model: DiffuRecModelConfig
+
+
+def build_diffurec(cfg: DiffuRecConfig) -> DiffuRec:
+    m = cfg.model
+    return DiffuRec(
+        items=_cosmos_items(cfg),
+        n_blocks=m.n_blocks,
+        n_heads=m.n_heads,
+        ff_mult=m.ff_mult,
+        dropout=m.dropout,
+        emb_dropout=m.emb_dropout,
+        T=m.T,
+        noise_schedule=m.noise_schedule,
+        lambda_uncertainty=m.lambda_uncertainty,
+        rescale_timesteps=m.rescale_timesteps,
+        temperature=m.temperature,
+        train_prefixes=m.train_prefixes,
+        prefix_samples=m.prefix_samples,
+        retrieval_metric=m.retrieval_metric,
+        sampling_mode=m.sampling_mode,
+        loss_items=_loss_items(cfg),
+    )
+
+
 MODELS: dict[str, ModelSpec] = {
+    'diffurec':           ModelSpec(DiffuRecConfig,          build_diffurec),
     'sasrec':             ModelSpec(SASRecConfig,            build_sasrec),
     'sasrec_alphafuse':   ModelSpec(SASRecAlphaFuseConfig,   build_sasrec_alphafuse),
     'sasrec_text':        ModelSpec(SASRecTextConfig,        build_sasrec_text),

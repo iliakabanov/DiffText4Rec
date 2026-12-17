@@ -1,0 +1,60 @@
+seed: 42
+model_type: dreamrec_cosmos
+
+# Как cosmos_d3, но 2000 эпох: после 200 эпох лосс ещё падал (0,0193), а сэмплы сжаты к центру моды
+# (средний угол 4–5° против 11–13° у истины, ~50 разных книг из 2000 сэмплов при носителе 600–2400).
+
+data:
+  data_dir: ./data/processed/synthetic_sphere_d3
+  padding_idx: 20000
+  n_items: 20000
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 20
+
+model:
+  items:
+    source: text
+    emb_path: ./data/processed/synthetic_sphere_d3/item_embeddings.pickle
+    preprocess:
+      center: false
+      pca: null
+      scale_std: none
+
+  n_heads: 2
+  n_layers: 2
+  d_ff: 256
+  dropout: 0.1
+
+  n_blocks: 2
+  denoiser_heads: 4
+  mlp_mult: 4
+  denoiser_dropout: 0.0
+
+  T: 1000
+  beta_schedule: linear
+  retrieval_metric: dot
+  train_prefixes: true
+  target_window: 1
+  loss: mse
+
+optimizer:
+  name: adamw
+  lr: 1e-4
+  weight_decay: 0.0
+  grad_clip: 1.0
+  num_epochs: 2000         # ≈ 45 мин локально (200 эпох — 4,6 мин)
+  warmup_epochs: 0
+  ema_decay: null
+
+eval:
+  every_epochs: 200
+  top_k: [50]
+  select_metric: Recall@50   # отчитываемся по latest.pt
+  num_sample_steps: 50
+  neighbors_per_sample: 5
+  exclude_seen: false
+
+output:
+  dir: ./checkpoints/synthetic_sphere
+  run_name: cosmos_d3_long

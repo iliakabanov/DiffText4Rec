@@ -1,0 +1,54 @@
+seed: 42
+model_type: dreamrec_text  # DreamRec (Yang et al., 2023): энкодер SASRec → h, MLP-денойзер concat(x_t, h, t), x0-MSE, CFG;
+                           #   замороженная таблица S_1024 × √1024, как у cosmos_text_s1024_mse
+
+data:
+  data_dir: ./data/processed/books_temporal   # как sasrec_text_s1024_dot, cosmos_text_s1024_mse, diffurec_text_s1024
+  emb_path: ./data/processed/books/qwen3-embedding-0.6b_text.pickle
+  whitening_cache: ./data/processed/books/whitening_cache_qwen_unused.npz   # нужен только при pca; тут pca: null
+  padding_idx: 55926
+  n_items: 55926
+  batch_size: 256          # с train_prefixes строк в батче ≈ ×15 (все префиксы истории)
+  num_workers: 4
+  max_seq_len: 49
+
+model:
+  preprocess:              # S_1024 × √1024: центрирование, нормировка строк, длина 32 — дисперсия координаты ≈ 1,
+    center: true           #   как у шума DDPM; все книги одной длины, поэтому dot = cosine = l2 по порядку
+    pca: null
+    scale_std: none
+    l2_normalize: true
+    l2_radius: 32.0
+  # архитектура и процесс — дефолты оригинала (D:/Skoltech/Thesis/DreamRec/DreamRec.py), ширина — d = 1024
+  n_heads: 1
+  n_layers: 1              # SASRec-блоков в энкодере истории
+  d_ff: 1024
+  dropout: 0.1
+  T: 200
+  beta_schedule: exp
+  p_uncond: 0.1            # CFG: доля строк с пустым условием на обучении
+  w_cfg: 2.0               # сила guidance на инференсе
+  retrieval_metric: dot    # как в оригинале (x̂_0 · E^T); при равных длинах книг = cosine
+  train_prefixes: true     # каждая позиция истории предсказывает следующую книгу — как у остальных моделей сравнения
+  loss: mse
+
+optimizer:
+  name: adamw              # оригинал: Adam, lr 5e-3 при d = 64; при d = 1024 — 1e-4, как у cosmos_text_s1024_mse
+  lr: 1e-4
+  weight_decay: 0.0
+  grad_clip: 1.0
+  num_epochs: 400
+  warmup_epochs: 0
+  ema_decay: null
+
+eval:
+  every_epochs: 5
+  top_k: [50]
+  item_groups: true        # HR@50, Recall@50 по всем ответам и Recall@50 по старым и новым книгам
+  num_sample_steps: 50     # шагов обратного DDPM (из T = 200)
+  exclude_seen: false
+  select_metric: Recall@50 # выдача — один сэмпл, как в оригинале
+
+output:
+  dir: ./checkpoints/books_temporal
+  run_name: dreamrec_text_s1024

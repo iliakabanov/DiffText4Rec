@@ -262,9 +262,10 @@ class DreamRecText(GenerativeRecommender):
                  pca: int | None, scale_std: str, whitening_cache: str | Path | None,
                  n_heads: int, d_ff: int, dropout: float, max_seq_len: int,
                  T: int, beta_schedule: str, p_uncond: float, w_cfg: float, retrieval_metric: str,
-                 train_prefixes: bool = False, n_layers: int = 1, **loss_kwargs):
+                 train_prefixes: bool = False, n_layers: int = 1, l2_normalize: bool = False,
+                 l2_radius: float | None = None, **loss_kwargs):
         items = ItemEmbedding.text(item_embeddings_raw, padding_idx, center, pca, scale_std,
-                                   whitening_cache)
+                                   whitening_cache, l2_normalize=l2_normalize, l2_radius=l2_radius)
         super().__init__(
             items=items,
             encoder=HistoryEncoder(items.d_emb, n_heads, d_ff, dropout, max_seq_len, n_layers),

@@ -1,0 +1,51 @@
+seed: 42
+model_type: sasrec_text    # один вектор на замороженной таблице генератора
+
+data:
+  data_dir: ./data/processed/synthetic_sphere_d3   # scripts/make_synthetic_sphere.py --d 3
+  padding_idx: 20000       # = item_num из data_statis.df
+  n_items: 20000
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 20          # = seq_size: история — 20 книг
+
+model:
+  items:                   # та же таблица, что у cosmos_d3
+    source: text
+    emb_path: ./data/processed/synthetic_sphere_d3/item_embeddings.pickle   # S^2 радиуса √3, вложенная в ℝ^64
+    preprocess:   # эмбеддинги генератора как есть
+      center: false
+      pca: null
+      scale_std: none
+
+  n_heads: 2
+  n_layers: 2
+  d_ff: 256
+  dropout: 0.1
+  loss: ce                 # полный softmax по каталогу: минимизирует KL (docs, часть 1)
+  neg_ratio: 64            # только infonce
+  temperature: 1.0         # нормы книг равны (√3): dot = √3·‖h‖·cos, острота пика обучается через ‖h‖
+  loss_metric: dot         #   (vmf-группы: κ ≈ 40 → ‖h‖ ≈ 23); при τ = 0,25 стартовый лосс 18 ≫ ln 20 000 ≈ 9,9
+  retrieval_metric: dot
+  train_prefixes: true
+  target_window: 1
+  train_items_only: false  # часть носителя p не встречается в train — его нельзя выкидывать из softmax
+
+optimizer:
+  name: adam
+  lr: 1e-3
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 100          # 22 400 пользователей при batch_size 256: 88 шагов на эпоху
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 10
+  top_k: [50]
+  select_metric: Recall@50
+  exclude_seen: false      # история и ответы — сэмплы с повторами: ответ может совпасть с книгой истории
+
+output:
+  dir: ./checkpoints/synthetic_sphere
+  run_name: sasrec_d3
