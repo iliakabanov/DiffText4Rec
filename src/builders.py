@@ -232,11 +232,13 @@ class ItemPreprocessConfig:
     pca:       int | None    # k — проекция на топ-k главных компонент; null — без проекции
     scale_std: str           # global — один std на все координаты; per_component — свой у каждой; none — без масштаба
     l2_normalize: bool = False   # true — в конце нормировать строки (S_d опытов с истинами: center + l2_normalize)
+    l2_radius: float | None = None   # после l2_normalize растянуть строки до этой длины (диффузия: √d)
 
 
 def _preprocess_kwargs(p: ItemPreprocessConfig) -> dict:
     return dict(center=p.center, pca=p.pca, scale_std=p.scale_std,
-                **({'l2_normalize': True} if p.l2_normalize else {}))
+                **({'l2_normalize': True} if p.l2_normalize else {}),
+                **({'l2_radius': p.l2_radius} if p.l2_radius is not None else {}))
 
 
 # --------------------------------------------------------------------------- #

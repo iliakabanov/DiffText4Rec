@@ -94,6 +94,7 @@ class ItemEmbedding(nn.Module):
         scale_std: str,
         whitening_cache: str | Path | None,
         l2_normalize: bool = False,
+        l2_radius: float | None = None,
     ) -> ItemEmbedding:
         """
         Замороженные текстовые эмбеддинги (N_items, D_raw) после предобработки whitening.preprocess_items:
@@ -101,10 +102,12 @@ class ItemEmbedding(nn.Module):
         scale_std — global, per_component или none; l2_normalize — в конце нормировать строки.
         whitening_cache нужен только при pca.
         """
-        emb = preprocess_items(emb_raw, center, pca, scale_std, whitening_cache, l2_normalize=l2_normalize)
+        emb = preprocess_items(emb_raw, center, pca, scale_std, whitening_cache, l2_normalize=l2_normalize,
+                               l2_radius=l2_radius)
         weight = torch.from_numpy(np.vstack([emb, np.zeros((1, emb.shape[1]), dtype=np.float32)]))
         info = {'item_embedding': 'text', 'center': center, 'pca': pca, 'scale_std': scale_std,
-                **({'l2_normalize': True} if l2_normalize else {})}
+                **({'l2_normalize': True} if l2_normalize else {}),
+                **({'l2_radius': l2_radius} if l2_radius is not None else {})}
         return cls(weight, padding_idx, trainable=False, info=info)
 
     def forward(self, idx: torch.LongTensor) -> torch.Tensor:
