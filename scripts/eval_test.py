@@ -100,9 +100,11 @@ def main() -> None:
     ap.add_argument('--freq', nargs='*', default=[],
                     help='ПОДПИСЬ=путь.npz[:округление] — выдача по частотам из scripts/books_diffusion_p.py '
                          '(округление по умолчанию l2); только у пользователей npz')
-    ap.add_argument('--baselines', nargs='*', default=[], choices=['pop', 'knn'],
+    ap.add_argument('--baselines', nargs='*', default=[], choices=['pop', 'knn', 'last', 'mean'],
                     help='pop — популярность до отсечки; knn — 50 ближайших пользователей val по истории (мешок '
-                         'кластеров k-means c500, TF-IDF), их последние 5 книг до отсечки')
+                         'кластеров k-means c500, TF-IDF), их последние 5 книг до отсечки; last / mean — вектор '
+                         'последней книги истории / средний вектор истории (последние 49, как у моделей) в S_1024, '
+                         '50 ближайших по скалярному произведению')
     ap.add_argument('--users', type=int, default=5000)
     ap.add_argument('--modes', nargs='+', default=['1 сэмпл', '10 сэмплов × 5', 'шаг из нуля'],
                     help='способы выдачи генеративных моделей')
@@ -151,9 +153,21 @@ def main() -> None:
             Hv = torch.as_tensor(history_vectors(list(allval['seq']), np.load(ROOT / 'checkpoints/books_kmeans_c500.npy'),
                                                  500), device=dev)
             last5 = [np.asarray(s)[-5:] for s in allval['seq']]
+        if {'last', 'mean'} & set(args.baselines):                               # S_1024: центрирование + норма 1
+            E = torch.tensor(np.asarray(pd.read_pickle(ROOT / 'data/processed/books/qwen3-embedding-0.6b_text.pickle')),
+                             dtype=torch.float32, device=dev)
+            S = torch.nn.functional.normalize(E - E.mean(0), dim=1)
+            S = torch.cat([S, torch.zeros(1, S.shape[1], device=dev)])         # паддинг 55926 → нулевой вектор
         for s, b in enumerate(batches(val, 49, 55926, args.bs, 'targets', dev)):
             uid = users[s * args.bs: s * args.bs + len(b['history'])]
             tg = b['targets']
+            if 'last' in args.baselines:                                         # паддинг слева → последняя позиция
+                score('последняя книга истории', 'S_1024, dot', uid,
+                      (S[b['history'][:, -1]] @ S[:-1].T).topk(50, 1).indices, tg)
+            if 'mean' in args.baselines:
+                v = (S[b['history']] * b['mask'][..., None]).sum(1) / b['mask'].sum(1, keepdim=True)
+                score('средний вектор истории', 'S_1024, dot', uid,
+                      (v @ S[:-1].T).topk(50, 1).indices, tg)
             if 'pop' in args.baselines:
                 score('популярность', 'до отсечки', uid, (pop + tie((len(uid), 55926))).topk(50, 1).indices, tg)
             if 'knn' in args.baselines:
