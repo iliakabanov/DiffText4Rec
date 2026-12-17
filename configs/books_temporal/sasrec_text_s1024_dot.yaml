@@ -1,0 +1,52 @@
+seed: 42
+model_type: sasrec_text    # SASRec в S_1024 (как ученик A из configs/books_truth): центрирование + нормировка строк, скор ⟨h, e⟩
+
+data:
+  data_dir: ./data/processed/books_temporal   # как cosmos_text_*: train до отсечки, val — все пользователи val
+  padding_idx: 55926
+  n_items: 55926
+  batch_size: 256
+  num_workers: 4
+  max_seq_len: 49
+
+model:
+  items:
+    source: text
+    emb_path: ./data/processed/books/qwen3-embedding-0.6b_text.pickle
+    preprocess:            # S_1024: центрирование + нормировка строк (длина книги 1)
+      center: true
+      pca: null
+      scale_std: none
+      l2_normalize: true
+
+  n_heads: 2
+  n_layers: 2              # лучшая архитектура поиска учеников (val-select): 2 блока, dropout 0,3, lr 3e-4
+  d_ff: 1024
+  dropout: 0.3
+  loss: ce
+  neg_ratio: 64            # не используется при ce
+  temperature: 1           # логиты = ⟨h, e⟩, h без нормировки: норма — острота распределения под пользователя
+  loss_metric: dot
+  retrieval_metric: dot    # все книги длины 1: dot = cosine по порядку
+  train_prefixes: true
+  target_window: 1
+  train_items_only: true   # softmax лосса — по тёплым товарам; выдача — по всему каталогу
+
+optimizer:
+  name: adam
+  lr: 3e-4
+  weight_decay: 0
+  grad_clip: 1.0
+  num_epochs: 20           # у ученика A пик NDCG@20 на 17–20-й эпохе
+  warmup_epochs: 1
+  ema_decay: null
+
+eval:
+  every_epochs: 1
+  top_k: [20, 50]
+  select_metric: NDCG@20
+  exclude_seen: false
+
+output:
+  dir: ./checkpoints/books_temporal
+  run_name: sasrec_text_s1024_dot
