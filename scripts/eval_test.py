@@ -11,7 +11,8 @@
   генеративные (COSMOS и т. п.):
     «1 сэмпл»       — один сэмпл DDPM (eval.num_sample_steps шагов), 50 ближайших книг по каждой из --metrics;
     «10 сэмплов × 5» — первые 5 ближайших у каждого из 10 сэмплов, без повторов (как eval при обучении; его метрика);
-    «шаг из нуля»   — x_T = 0, один вызов денойзера при t = T, его x̂_0 → 50 ближайших по каждой из --metrics.
+    «шаг из нуля»   — x = 0, один вызов денойзера на самом шумном шаге t = T − 1 (τ = 1/T), его x̂_0 → 50 ближайших
+                      по каждой из --metrics.
 Сэмплинг — с сидом train.EVAL_SEED. Модели вида ученика (sasrec_distill) собираются без учителей.
 Разность с --ref (её первым способом) — среднее и 95 % бутстреп-интервал по пользователям.
 
@@ -61,10 +62,11 @@ def load(spec_str: str, dev):
 
 @torch.no_grad()
 def zero_step(model, history: torch.LongTensor, mask: torch.FloatTensor) -> torch.Tensor:
-    """x̂_0 денойзера из x_T = 0 при t = T: (B, d)."""
+    """x̂_0 денойзера из x = 0 на самом шумном шаге t = T − 1 (первый шаг сэмплинга; шаг T модель не видела): (B, d).
+    У DDPM τ = 1 − t/T (processes.DDPM.tau), так что это τ = 1/T, а не 1 (τ = 1 — почти чистый x)."""
     ctx = model.denoiser.cached(sample_context(model.encode_history(history, mask), 1))
     x = torch.zeros(int(ctx.rows.sum()), model.denoiser.d, device=history.device)
-    tau = torch.ones(x.shape[0], device=history.device)
+    tau = model.process.tau(torch.full((x.shape[0],), model.process.T - 1, device=history.device))
     return model.denoiser.guided(x, ctx, tau, 0.0)
 
 
